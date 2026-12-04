@@ -20,6 +20,7 @@ android {
     versionName = "1.0.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    buildConfigField("String", "APP_CHECK_DEBUG_TOKEN", "\"${(System.getenv("APP_CHECK_DEBUG_TOKEN") ?: "").trim()}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -130,7 +131,6 @@ dependencies {
   implementation(libs.firebase.auth)
   implementation(libs.firebase.firestore)
   implementation(libs.firebase.ai)
-  implementation(libs.firebase.appcheck.playintegrity)
   implementation(libs.firebase.appcheck.debug)
 
   // Google Sign-In & Credential Manager
