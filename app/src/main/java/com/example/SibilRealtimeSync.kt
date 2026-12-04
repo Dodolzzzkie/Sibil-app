@@ -14,9 +14,13 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -69,7 +73,14 @@ internal object SibilRealtimeDbRest {
 
   suspend fun fetchIdToken(user: FirebaseUser, forceRefresh: Boolean = false): String? {
     return try {
-      user.getIdToken(forceRefresh).awaitFirebaseTask().token?.takeIf { it.isNotBlank() }
+      withTimeout(10_000L) {
+        user.getIdToken(forceRefresh).awaitFirebaseTask().token?.takeIf { it.isNotBlank() }
+      }
+    } catch (e: TimeoutCancellationException) {
+      Log.w(TAG, "Timed out fetching Firebase ID token: ${e.message}")
+      null
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Throwable) {
       Log.w(TAG, "Unable to fetch Firebase ID token: ${e.message}")
       null
@@ -111,6 +122,11 @@ internal object SibilRealtimeDbRest {
       }
     }
 
+    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+      if (cause != null) {
+        runCatching { connection.disconnect() }
+      }
+    }
     try {
       if (jsonBody != null && connection.doOutput) {
         OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
@@ -125,6 +141,7 @@ internal object SibilRealtimeDbRest {
       }.orEmpty()
       RealtimeDbHttpResponse(statusCode = statusCode, body = responseText)
     } finally {
+      cancelHandle?.dispose()
       connection.disconnect()
     }
   }

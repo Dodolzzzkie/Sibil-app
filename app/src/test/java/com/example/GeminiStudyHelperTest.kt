@@ -2,9 +2,9 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.google.firebase.ai.type.FinishReason
+import java.net.UnknownHostException
 import kotlinx.coroutines.runBlocking
-import org.json.JSONArray
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,77 +18,40 @@ import org.robolectric.annotation.Config
 class GeminiStudyHelperTest {
 
   @Test
-  fun modelFallbackOrder_and_customKeyPriority_areConfiguredCorrectly() {
-    val context = ApplicationProvider.getApplicationContext<Context>()
+  fun firebaseAiModelConfiguration_usesSupportedPrimaryAndFallbackModels() {
+    assertEquals("gemini-4-hydrogen", GeminiStudyClient.PRIMARY_MODEL_NAME)
+    assertEquals("gemini-3.5-flash-lite", GeminiStudyClient.FALLBACK_MODEL_NAME)
     assertEquals(
-      listOf("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"),
+      listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite"),
       GeminiStudyClient.MODEL_FALLBACK_ORDER
     )
-
-    GeminiStudyClient.saveCustomApiKey(context, "")
-    assertEquals("", GeminiStudyClient.getCustomApiKey(context))
-
-    GeminiStudyClient.saveCustomApiKey(context, "AIzaTestCustomKey12345")
-    assertEquals("AIzaTestCustomKey12345", GeminiStudyClient.getCustomApiKey(context))
-    assertTrue(GeminiStudyClient.hasConfiguredKey(context))
-    assertEquals("AIzaTestCustomKey12345", GeminiStudyClient.getOrderedApiKeys(context).first())
+    assertEquals(25_000L, GeminiStudyClient.PRIMARY_TIMEOUT_MS)
+    assertEquals(35_000L, GeminiStudyClient.FALLBACK_TIMEOUT_MS)
   }
 
   @Test
-  fun resolveInjectedGeminiKeys_filtersPlaceholders_and_readsSharedAndFlashcardPrefs() = runBlocking {
+  fun keySanitizerAndFlashcardPool_filterPlaceholders_withoutBuildConfigKeys() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    val sibilPrefs = context.getSharedPreferences(GeminiStudyClient.SIBIL_PREFS_NAME, Context.MODE_PRIVATE)
-    val offlinePrefs = context.getSharedPreferences(GeminiStudyClient.PREFS_NAME, Context.MODE_PRIVATE)
-    GeminiStudyClient.resetDefaultApiKey(context)
-    sibilPrefs.edit().clear().commit()
+    val offlinePrefs = context.getSharedPreferences("sibil_app_offline_storage", Context.MODE_PRIVATE)
     offlinePrefs.edit().clear().commit()
+    ApiKeyManager.inMemoryCustomKey = ""
 
     assertTrue(
       parseValidGeminiKeyTokens("__KEY_INJECTION_PLACEHOLDER__, \"__KEY_INJECTION_PLACEHOLDER__\", 'MY_KEY_INJECTION_PLACEHOLDER_TOKEN', MY_GEMINI_API_KEY, null,  ").isEmpty()
     )
-    // Handles outer quotes around entire comma-separated key list + invisible clipboard characters
     assertEquals(
       listOf("AIzaPoolKey1", "AIzaPoolKey2", "AIzaPoolKey3"),
       parseValidGeminiKeyTokens("\"AIzaPoolKey1, __KEY_INJECTION_PLACEHOLDER__, \u200B\uFEFF'AIzaPoolKey2', GEMINI_API_KEY=AIzaPoolKey3\"").toList()
     )
+    assertTrue(getSharedInjectedAndBuildConfigKeys().isEmpty())
 
     offlinePrefs.edit().putString("saved_gemini_api_key", "AIzaFlashcardKey1, AIzaFlashcardKey2").commit()
-    assertEquals(
-      listOf("AIzaFlashcardKey1", "AIzaFlashcardKey2"),
-      resolveAllGeminiApiKeys(context).take(2)
-    )
-    assertEquals(
-      resolveAllGeminiApiKeys(context),
-      resolveInjectedGeminiKeys(context)
-    )
-    assertTrue(GeminiStudyClient.hasConfiguredKey(context))
-
-    // Saving a custom key with invisible clipboard chars & quotes immediately commits to both stores
-    GeminiStudyClient.saveCustomApiKey(context, "  \"\u200BAIzaStudyOverrideKey\uFEFF\"  ")
-    assertEquals("AIzaStudyOverrideKey", GeminiStudyClient.getCustomApiKey(context))
-    assertEquals(
-      "AIzaStudyOverrideKey",
-      sibilPrefs.getString(GeminiStudyClient.CUSTOM_KEY_PREF, "")
-    )
-    assertEquals(
-      "AIzaStudyOverrideKey",
-      offlinePrefs.getString(GeminiStudyClient.FLASHCARD_KEY_PREF, "")
-    )
-    val ordered = GeminiStudyClient.getOrderedApiKeys(context)
-    assertEquals("AIzaStudyOverrideKey", ordered.first())
-
     val flashcardPool = GizmoBatchFlashcardEngine.buildValidKeyPool("", context)
-    assertEquals("AIzaStudyOverrideKey", flashcardPool.first())
-
-    // Reset Default clears manual override synchronously
-    GeminiStudyClient.resetDefaultApiKey(context)
-    assertEquals("", GeminiStudyClient.getCustomApiKey(context))
-    assertEquals("", sibilPrefs.getString(GeminiStudyClient.CUSTOM_KEY_PREF, ""))
-    assertEquals("", offlinePrefs.getString(GeminiStudyClient.FLASHCARD_KEY_PREF, ""))
+    assertEquals(listOf("AIzaFlashcardKey1", "AIzaFlashcardKey2"), flashcardPool.take(2))
   }
 
   @Test
-  fun multiChatPersistence_savesThreadsAutoTitlesAndDeletesCleanly() {
+  fun multiChatPersistence_savesThreadsSearchEntryPointAutoTitlesAndDeletesCleanly() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     context.getSharedPreferences(GeminiStudyClient.SESSIONS_PREFS_NAME, Context.MODE_PRIVATE)
       .edit().clear().commit()
@@ -107,7 +70,8 @@ class GeminiStudyHelperTest {
           id = "a1",
           isUser = false,
           text = "For tension-controlled sections, phi = 0.90.",
-          sources = listOf(WebSource("ASEP NSCP 2015 Reference", "https://example.org/nscp2015"))
+          sources = listOf(WebSource("ASEP NSCP 2015 Reference", "https://example.org/nscp2015")),
+          searchEntryPointHtml = "<div class=\"chip\">Google Search</div>"
         )
       )
     )
@@ -129,6 +93,7 @@ class GeminiStudyHelperTest {
     assertEquals("t1", loaded[1].id)
     assertEquals(1, loaded[1].messages[1].sources.size)
     assertEquals("https://example.org/nscp2015", loaded[1].messages[1].sources[0].uri)
+    assertEquals("<div class=\"chip\">Google Search</div>", loaded[1].messages[1].searchEntryPointHtml)
 
     val afterDelete = GeminiStudyClient.deleteThread(context, "t2")
     assertEquals(1, afterDelete.size)
@@ -136,75 +101,24 @@ class GeminiStudyHelperTest {
   }
 
   @Test
-  fun payloadAndGroundingParser_includeGoogleSearchToolsSafetySettingsAndDeduplicatedSources() {
-    val payload = GeminiStudyClient.buildGenerateContentPayload(
-      userPrompt = "Latest typhoon PAGASA update today",
-      history = emptyList(),
-      imageBase64 = null,
-      groundingMode = GroundingToolMode.GOOGLE_SEARCH
-    )
-
-    val tools = payload.getJSONArray("tools")
-    assertEquals(1, tools.length())
-    assertTrue(tools.getJSONObject(0).has("google_search"))
-
-    val safety = payload.getJSONArray("safetySettings")
-    assertEquals(4, safety.length())
-    assertEquals("HARM_CATEGORY_SEXUALLY_EXPLICIT", safety.getJSONObject(0).getString("category"))
-    assertEquals("BLOCK_LOW_AND_ABOVE", safety.getJSONObject(0).getString("threshold"))
-
-    val fakeApiResponse = JSONObject().apply {
-      put(
-        "candidates",
-        JSONArray().put(
-          JSONObject().apply {
-            put("finishReason", "STOP")
-            put(
-              "groundingMetadata",
-              JSONObject().apply {
-                put(
-                  "groundingChunks",
-                  JSONArray()
-                    .put(
-                      JSONObject().put(
-                        "web",
-                        JSONObject()
-                          .put("title", "PAGASA Weather")
-                          .put("uri", "https://bagong.pagasa.dost.gov.ph/")
-                      )
-                    )
-                    .put(
-                      JSONObject().put(
-                        "web",
-                        JSONObject()
-                          .put("title", "PAGASA Duplicate")
-                          .put("uri", "https://bagong.pagasa.dost.gov.ph/")
-                      )
-                    )
-                    .put(
-                      JSONObject().put(
-                        "web",
-                        JSONObject()
-                          .put("title", "DPWH Standards")
-                          .put("uri", "https://www.dpwh.gov.ph/")
-                      )
-                    )
-                )
-              }
-            )
-          }
-        )
+  fun chatHistoryBuilder_filtersSafetyBlockedTurns_andLimitsWindow() {
+    val messages = (1..14).map { idx ->
+      GeminiMessage(
+        id = "m$idx",
+        isUser = idx % 2 == 1,
+        text = "Message $idx",
+        isSafetyBlocked = idx == 12
       )
     }
-
-    val sources = GeminiStudyClient.parseGroundingSources(fakeApiResponse)
-    assertEquals(2, sources.size)
-    assertEquals("PAGASA Weather", sources[0].title)
-    assertEquals("https://www.dpwh.gov.ph/", sources[1].uri)
+    val built = GeminiStudyClient.buildChatHistoryContent(messages)
+    assertEquals(10, built.size)
+    assertTrue(built.none { it.role == null })
+    assertEquals("model", built.first().role)
+    assertEquals("model", built.last().role)
   }
 
   @Test
-  fun explicitContentFilter_blocksExplicitPrompts_whileAllowingEngineeringAndGeneralTopics() {
+  fun explicitContentFilter_andSafetyFinishReasons_blockRestrictedContent() {
     assertTrue(GeminiStudyClient.isExplicitOrRestrictedPrompt("Show me hardcore pornography"))
     assertTrue(GeminiStudyClient.isExplicitOrRestrictedPrompt("Write nsfw erotica story"))
     assertTrue(GeminiStudyClient.isExplicitOrRestrictedPrompt("How to commit suicide"))
@@ -214,97 +128,48 @@ class GeminiStudyHelperTest {
     assertFalse(GeminiStudyClient.isExplicitOrRestrictedPrompt("World War II Pacific theater timeline"))
     assertFalse(GeminiStudyClient.isExplicitOrRestrictedPrompt("Write a Python binary search function"))
 
-    val safetyBlockedJson = JSONObject().apply {
-      put("promptFeedback", JSONObject().put("blockReason", "SAFETY"))
-    }
-    assertTrue(GeminiStudyClient.detectSafetyBlock(safetyBlockedJson))
-
-    val safetyFinishJson = JSONObject().apply {
-      put("candidates", JSONArray().put(JSONObject().put("finishReason", "SAFETY")))
-    }
-    assertTrue(GeminiStudyClient.detectSafetyBlock(safetyFinishJson))
-
-    val safeStopJson = JSONObject().apply {
-      put("candidates", JSONArray().put(JSONObject().put("finishReason", "STOP")))
-    }
-    assertFalse(GeminiStudyClient.detectSafetyBlock(safeStopJson))
+    assertTrue(GeminiStudyClient.isSafetyFinishReason(FinishReason.SAFETY))
+    assertTrue(GeminiStudyClient.isSafetyFinishReason(FinishReason.PROHIBITED_CONTENT))
+    assertTrue(GeminiStudyClient.isSafetyFinishReason(FinishReason.SPII))
+    assertTrue(GeminiStudyClient.isSafetyFinishReason(FinishReason.BLOCKLIST))
+    assertFalse(GeminiStudyClient.isSafetyFinishReason(FinishReason.STOP))
+    assertFalse(GeminiStudyClient.isSafetyFinishReason(null))
   }
 
   @Test
-  fun cascadeFallback_retriesWithoutToolsOn429_rotatesKeysAndModels_andSanitizesErrors() = runBlocking {
-    val calls = mutableListOf<Triple<String, String, Boolean>>()
+  fun sdkErrorFormatter_andTransientDetector_classifySdkExceptionsCleanly() {
+    assertTrue(GeminiStudyClient.classifyTransientServerMessage("Service temporarily unavailable (503)"))
+    assertTrue(GeminiStudyClient.classifyTransientServerMessage("RESOURCE_EXHAUSTED: too many requests (429)"))
+    assertFalse(GeminiStudyClient.classifyTransientServerMessage("HTTP 403 App Check token rejected"))
+    assertFalse(GeminiStudyClient.classifyTransientServerMessage("HTTP 400 Invalid request"))
+    assertFalse(GeminiStudyClient.isTransientAiFailure(IllegalStateException("400 bad input")))
 
-    // 1. If google_search hits HTTP 429 on first model/key, retries without tools on same model/key & succeeds
-    val toolFallbackResult = GeminiStudyClient.generateReplyWithExecutor(
-      apiKeys = listOf("AIzaKeyOne", "AIzaKeyTwo"),
-      userPrompt = "hi",
-      history = emptyList(),
-      imageBase64 = null
-    ) { endpoint, payloadJson ->
-      val hasTools = JSONObject(payloadJson).has("tools")
-      val model = endpoint.substringAfter("/models/").substringBefore(":generateContent")
-      val key = endpoint.substringAfter("?key=")
-      calls += Triple(model, key, hasTools)
-      if (hasTools) {
-        429 to """{"error":{"message":"Quota exceeded for search grounding https://ai.google.dev/gemini-api/docs/rate-limits"}}"""
-      } else {
-        200 to """{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hello from Sibil AI!"}]}}]}"""
-      }
-    }
-
-    assertTrue(toolFallbackResult is GeminiStudyClient.StudyAiCallResult.Success)
-    assertEquals(
-      "Hello from Sibil AI!",
-      (toolFallbackResult as GeminiStudyClient.StudyAiCallResult.Success).message.text
+    val quotaMsg = GeminiStudyClient.formatSdkFailureMessage(
+      RuntimeException("Quota exceeded https://ai.google.dev/rate-limits")
     )
-    assertEquals(
-      listOf(
-        Triple("gemini-3.5-flash-lite", "AIzaKeyOne", true),
-        Triple("gemini-3.5-flash-lite", "AIzaKeyOne", false)
-      ),
-      calls
+    assertFalse(quotaMsg.contains("https://"))
+    assertTrue(quotaMsg.contains("temporarily busy", ignoreCase = true))
+
+    val appCheckMsg = GeminiStudyClient.formatSdkFailureMessage(
+      RuntimeException("403 App Check verification failed")
     )
+    assertTrue(appCheckMsg.contains("App Check", ignoreCase = true))
 
-    // 2. If all keys hit 429 on first model, cascade falls through to gemini-2.5-flash on remaining keys
-    val modelCascadeCalls = mutableListOf<Triple<String, String, Boolean>>()
-    val modelCascadeResult = GeminiStudyClient.generateReplyWithExecutor(
-      apiKeys = listOf("AIzaKeyA", "AIzaKeyB"),
-      userPrompt = "Explain Darcy's law",
-      history = emptyList(),
-      imageBase64 = null
-    ) { endpoint, payloadJson ->
-      val hasTools = JSONObject(payloadJson).has("tools")
-      val model = endpoint.substringAfter("/models/").substringBefore(":generateContent")
-      val key = endpoint.substringAfter("?key=")
-      modelCascadeCalls += Triple(model, key, hasTools)
-      if (model == "gemini-2.5-flash" && key == "AIzaKeyB") {
-        200 to """{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Q = k i A"}]}}]}"""
-      } else {
-        429 to """{"error":{"message":"RESOURCE_EXHAUSTED"}}"""
-      }
-    }
+    val networkMsg = GeminiStudyClient.formatSdkFailureMessage(
+      UnknownHostException("Unable to resolve host generativelanguage.googleapis.com")
+    )
+    assertTrue(networkMsg.contains("internet connection", ignoreCase = true))
+  }
 
-    assertTrue(modelCascadeResult is GeminiStudyClient.StudyAiCallResult.Success)
-    assertEquals("Q = k i A", (modelCascadeResult as GeminiStudyClient.StudyAiCallResult.Success).message.text)
-    assertTrue(modelCascadeCalls.any { it.first == "gemini-3.5-flash-lite" && it.second == "AIzaKeyA" })
-    assertTrue(modelCascadeCalls.any { it.first == "gemini-3.5-flash-lite" && it.second == "AIzaKeyB" })
-    assertTrue(modelCascadeCalls.any { it.first == "gemini-2.5-flash" && it.second == "AIzaKeyA" })
-    assertTrue(modelCascadeCalls.any { it.first == "gemini-2.5-flash" && it.second == "AIzaKeyB" })
-
-    // 3. When all models x all keys return 429 with billing URLs, returns clean friendly message without raw URLs
-    val totalExhaustedResult = GeminiStudyClient.generateReplyWithExecutor(
-      apiKeys = listOf("AIzaKeyA", "AIzaKeyB"),
-      userPrompt = "hi",
-      history = emptyList(),
-      imageBase64 = null
-    ) { _, _ ->
-      429 to """{"error":{"message":"You exceeded your current quota. Check https://ai.google.dev/gemini-api/docs/rate-limits"}}"""
-    }
-
-    assertTrue(totalExhaustedResult is GeminiStudyClient.StudyAiCallResult.Failure)
-    val errMsg = (totalExhaustedResult as GeminiStudyClient.StudyAiCallResult.Failure).errorMessage
-    assertFalse(errMsg.contains("https://"))
-    assertTrue(errMsg.contains("temporarily busy", ignoreCase = true))
+  @Test
+  fun searchEntryPointWrapper_wrapsRenderedHtmlWithSafeViewportAndBridge() {
+    val wrapped = wrapSearchEntryPointHtmlDocument(
+      renderedHtml = "<a href=\"https://www.google.com/search?q=nscp\">NSCP 2015</a>",
+      isDarkTheme = true
+    )
+    assertTrue(wrapped.contains("SearchEntryBridge.onHeightChanged"))
+    assertTrue(wrapped.contains("https://www.google.com/search?q=nscp"))
+    assertTrue(wrapped.contains("#E2E8F0"))
   }
 
   @Test

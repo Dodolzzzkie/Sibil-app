@@ -466,10 +466,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -490,6 +493,8 @@ object ApiKeyManager {
   private val exhaustedKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
   @Volatile
   private var activeKeyCache: String? = null
+  @Volatile
+  internal var inMemoryCustomKey: String = ""
 
   fun getCompiledKeys(): List<String> {
     return parseValidGeminiKeyTokens(INJECTED_API_KEYS)
@@ -588,7 +593,7 @@ internal fun parseValidGeminiKeyTokens(raw: String): List<String> {
 
 internal fun getSharedPersonalOverrideKeys(context: Context? = null): List<String> {
   val ordered = LinkedHashSet<String>()
-  ordered.addAll(parseValidGeminiKeyTokens(GeminiStudyClient.inMemoryCustomKey))
+  ordered.addAll(parseValidGeminiKeyTokens(ApiKeyManager.inMemoryCustomKey))
   if (context != null) {
     val appCtx = context.applicationContext ?: context
     val sibilPrefs = appCtx.getSharedPreferences("sibil_prefs", Context.MODE_PRIVATE)
@@ -613,35 +618,9 @@ internal fun getSharedInjectedAndBuildConfigKeys(): List<String> {
   val ordered = LinkedHashSet<String>()
   if (!INJECTED_API_KEYS.contains("KEY_INJECTION_PLACEHOLDER", ignoreCase = true)) {
     ordered.addAll(parseValidGeminiKeyTokens(INJECTED_API_KEYS))
-  } else {
-    ordered.addAll(parseValidGeminiKeyTokens(INJECTED_API_KEYS))
   }
   for (poolEntry in COMPILED_DEVELOPER_KEY_POOL) {
     ordered.addAll(parseValidGeminiKeyTokens(poolEntry))
-  }
-
-  val ciBuildConfigKeys = try {
-    BuildConfig.CI_INJECTED_GEMINI_KEYS
-  } catch (_: Throwable) {
-    ""
-  }
-  ordered.addAll(parseValidGeminiKeyTokens(ciBuildConfigKeys))
-
-  val buildConfigKey = try {
-    BuildConfig.GEMINI_API_KEY
-  } catch (_: Throwable) {
-    ""
-  }
-  ordered.addAll(parseValidGeminiKeyTokens(buildConfigKey))
-
-  for (fieldName in listOf("GEMINI_API_KEYS", "GEMINI_KEYS")) {
-    val extraFieldVal = try {
-      val field = BuildConfig::class.java.getField(fieldName)
-      (field.get(null) as? String).orEmpty()
-    } catch (_: Throwable) {
-      ""
-    }
-    ordered.addAll(parseValidGeminiKeyTokens(extraFieldVal))
   }
   return ordered.toList()
 }
@@ -1369,6 +1348,8 @@ var pendingStudyPomodoroLabel by mutableStateOf("Study Focus")
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    configureAppCheck(this, intent)
+
     @Suppress("DEPRECATION")
     window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -3759,28 +3740,56 @@ fun getFirebaseAuthOrNull(context: Context? = null): FirebaseAuth? {
  * Maps Firebase Authentication exceptions to clear, user-friendly messages for the Liquid Glass Auth card.
  */
 fun mapFirebaseAuthExceptionToMessage(exception: Throwable?, isSignUp: Boolean): String {
+  if (exception is TimeoutCancellationException) {
+    return if (isSignUp) {
+      "Account creation timed out after 12 seconds. Please check your internet connection and try again."
+    } else {
+      "Sign in timed out after 12 seconds. Please check your internet connection and try again."
+    }
+  }
+  val errorCode = (exception as? FirebaseAuthException)?.errorCode.orEmpty()
+  val rawMessage = exception?.message.orEmpty()
+  val isNetworkFailure = exception is FirebaseNetworkException ||
+    exception is java.net.SocketTimeoutException ||
+    exception is java.net.UnknownHostException ||
+    exception is java.io.IOException ||
+    errorCode == "ERROR_NETWORK_REQUEST_FAILED" ||
+    rawMessage.contains("network", ignoreCase = true) ||
+    rawMessage.contains("timeout", ignoreCase = true) ||
+    rawMessage.contains("timed out", ignoreCase = true) ||
+    rawMessage.contains("unreachable", ignoreCase = true)
+
+  if (isNetworkFailure) {
+    return "Network error. Please check your internet connection and try again."
+  }
+
   if (isSignUp) {
     return when (exception) {
       is FirebaseAuthUserCollisionException -> "An account with this email already exists."
       is FirebaseAuthWeakPasswordException -> "Password must be at least 6 characters."
       is FirebaseAuthInvalidCredentialsException -> "Please enter a valid email address."
-      else -> "Registration failed: ${exception?.localizedMessage ?: "Unknown error"}"
+      else -> "Registration failed: ${exception?.localizedMessage?.takeIf { it.isNotBlank() } ?: "Unknown error"}"
     }
   } else {
-    val errorCode = (exception as? FirebaseAuthException)?.errorCode.orEmpty()
-    val rawMessage = exception?.message.orEmpty()
-    val isNetworkFailure = exception is FirebaseNetworkException ||
-      exception is java.net.SocketTimeoutException ||
-      exception is java.net.UnknownHostException ||
-      exception is java.io.IOException ||
-      errorCode == "ERROR_NETWORK_REQUEST_FAILED" ||
-      rawMessage.contains("network", ignoreCase = true) ||
-      rawMessage.contains("timeout", ignoreCase = true) ||
-      rawMessage.contains("unreachable", ignoreCase = true)
-    return if (isNetworkFailure) {
-      "Network error. Please check your internet connection."
-    } else {
-      "Invalid email or password. Please check your credentials."
+    return when {
+      errorCode == "ERROR_INVALID_EMAIL" ->
+        "Please enter a valid email address."
+      errorCode == "ERROR_USER_DISABLED" ->
+        "This account has been disabled. Please contact support."
+      errorCode == "ERROR_USER_NOT_FOUND" ->
+        "No account found for this email address."
+      errorCode == "ERROR_TOO_MANY_REQUESTS" ||
+        rawMessage.contains("too-many-requests", ignoreCase = true) ||
+        rawMessage.contains("unusual activity", ignoreCase = true) ->
+        "Too many failed attempts. Please wait a moment and try again."
+      exception is FirebaseAuthInvalidCredentialsException ||
+        exception is FirebaseAuthInvalidUserException ||
+        errorCode == "ERROR_WRONG_PASSWORD" ||
+        errorCode == "ERROR_INVALID_CREDENTIAL" ->
+        "Invalid email or password. Please check your credentials."
+      else ->
+        exception?.localizedMessage?.trim()?.takeIf { it.isNotBlank() }
+          ?: "Sign in failed. Please check your credentials and try again."
     }
   }
 }
@@ -4695,7 +4704,7 @@ class LocalStorageManager(context: Context) {
 
   fun saveGeminiApiKey(apiKey: String) {
     val cleaned = parseValidGeminiKeyTokens(apiKey).joinToString(",")
-    GeminiStudyClient.inMemoryCustomKey = cleaned
+    ApiKeyManager.inMemoryCustomKey = cleaned
     val sibilPrefs = appContext.getSharedPreferences("sibil_prefs", Context.MODE_PRIVATE)
     if (cleaned.isEmpty()) {
       prefs.edit()
@@ -4980,6 +4989,40 @@ class TaskViewModel(
     private set
   var cloudSyncError by mutableStateOf<String?>(null)
     private set
+  var sessionExpiredMessage by mutableStateOf<String?>(null)
+    private set
+
+  fun consumeSessionExpiredMessage(): String? {
+    val msg = sessionExpiredMessage
+    sessionExpiredMessage = null
+    return msg
+  }
+
+  /**
+   * Explicitly signs out stale Firebase Auth state before redirecting to the Sign In screen
+   * whenever sync detects an unavailable or expired session token.
+   */
+  fun handleSessionTokenError(
+    reason: String = "Session token unavailable — Please sign in again."
+  ) {
+    try {
+      FirebaseAuth.getInstance().signOut()
+    } catch (_: Throwable) {
+    }
+    activeSyncAccountId = null
+    lastObservedAuthUid = null
+    isCloudConnected = false
+    isGuestMode = false
+    hasSavedSession = false
+    cloudSyncError = reason
+    clearInitialSyncIndicators()
+    storageManager?.clearUserProfile()
+    selectedTaskFolder = DEFAULT_TASK_CATEGORY
+    refreshCachedTier()
+    activePushJob?.cancel()
+    activePushJob = null
+    sessionExpiredMessage = reason
+  }
 
   val isFirestoreSyncing: Boolean
     get() = isSyncingTasks || isSyncingSchedule || isSyncingFlashcards || isSyncingSettings || isManualSyncing
@@ -5022,6 +5065,7 @@ class TaskViewModel(
       isGuestMode = false
       isCloudConnected = true
       cloudSyncError = null
+      sessionExpiredMessage = null
       storageManager?.let { loadAccountDataForKey(it, currentAccountKey) }
       stopFirestoreSync()
       startFirestoreSync(forceReattach = true)
@@ -5181,8 +5225,7 @@ class TaskViewModel(
       try {
         val idToken = SibilRealtimeDbRest.fetchIdToken(cloudUser, forceRefresh = isManualTrigger).orEmpty()
         if (idToken.isBlank()) {
-          cloudSyncError = "Session token unavailable — Sign in again to sync"
-          clearInitialSyncIndicators()
+          handleSessionTokenError("Session token unavailable — Please sign in again.")
           onComplete?.invoke(false)
           return@launch
         }
@@ -5257,7 +5300,15 @@ class TaskViewModel(
         throw e
       } catch (e: RealtimeDbHttpException) {
         Log.e("SibilSync", "RTDB sync error HTTP ${e.statusCode}: ${e.responseBody}", e)
-        cloudSyncError = if (e.statusCode == 401 || e.statusCode == 403) {
+        val isTokenError = e.statusCode == 401 ||
+          e.responseBody.contains("Auth token is expired", ignoreCase = true) ||
+          e.responseBody.contains("Invalid auth token", ignoreCase = true)
+        if (isTokenError) {
+          handleSessionTokenError("Session token expired — Please sign in again.")
+          onComplete?.invoke(false)
+          return@launch
+        }
+        cloudSyncError = if (e.statusCode == 403) {
           "Cloud Sync permission denied (HTTP ${e.statusCode})"
         } else {
           "Cloud Sync unavailable (HTTP ${e.statusCode})"
@@ -5288,7 +5339,10 @@ class TaskViewModel(
     activePushJob = viewModelScope.launch {
       try {
         val idToken = SibilRealtimeDbRest.fetchIdToken(cloudUser, forceRefresh = false).orEmpty()
-        if (idToken.isBlank()) return@launch
+        if (idToken.isBlank()) {
+          handleSessionTokenError("Session token unavailable — Please sign in again.")
+          return@launch
+        }
         if (settingsOnly) {
           realtimeSyncGateway.patchSettings(uid, idToken, settingsSnapshot)
         } else {
@@ -5299,6 +5353,14 @@ class TaskViewModel(
         markSyncedNow()
       } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+      } catch (e: RealtimeDbHttpException) {
+        Log.w("SibilSync", "Deferred cloud push HTTP ${e.statusCode}: ${e.responseBody}")
+        val isTokenError = e.statusCode == 401 ||
+          e.responseBody.contains("Auth token is expired", ignoreCase = true) ||
+          e.responseBody.contains("Invalid auth token", ignoreCase = true)
+        if (isTokenError) {
+          handleSessionTokenError("Session token expired — Please sign in again.")
+        }
       } catch (e: Throwable) {
         Log.w("SibilSync", "Deferred cloud push error (retained locally): ${e.message}")
       }
@@ -5836,6 +5898,8 @@ class TaskViewModel(
 
   fun loginWithUsername(typedUsername: String, explicitDisplayName: String = "") {
     val cleanUsername = typedUsername.trim()
+    sessionExpiredMessage = null
+    cloudSyncError = null
     isGuestMode = false
     username = if (cleanUsername.isEmpty()) LocalStorageManager.GUEST_DISPLAY_NAME else cleanUsername
     val resolvedDisplay = explicitDisplayName.trim().ifBlank {
@@ -5867,6 +5931,7 @@ class TaskViewModel(
     lastObservedAuthUid = null
     isCloudConnected = false
     cloudSyncError = null
+    sessionExpiredMessage = null
     isGuestMode = true
     username = LocalStorageManager.GUEST_DISPLAY_NAME
     displayName = LocalStorageManager.GUEST_DISPLAY_NAME
@@ -6887,6 +6952,7 @@ fun CivilEngineeringProductivityApp(
       var isLoggedIn by rememberSaveable {
         mutableStateOf(initialFirebaseUser != null || isGuestMode)
       }
+      var isAuthFlowInProgress by remember { mutableStateOf(false) }
 
       LaunchedEffect(Unit) {
         val user = try {
@@ -6907,6 +6973,18 @@ fun CivilEngineeringProductivityApp(
         resolvedViewModel.startFirestoreSync()
       }
 
+      // Redirect cleanly to Sign In whenever sync detects an unavailable/expired session token
+      LaunchedEffect(resolvedViewModel.sessionExpiredMessage) {
+        if (resolvedViewModel.sessionExpiredMessage != null) {
+          try {
+            FirebaseAuth.getInstance().signOut()
+          } catch (_: Throwable) {
+          }
+          isGuestMode = false
+          isLoggedIn = false
+        }
+      }
+
       // Observe auth.currentUser and connect Firebase Realtime Database cloud sync for the workspace
       DisposableEffect(resolvedViewModel) {
         val auth = try {
@@ -6917,9 +6995,13 @@ fun CivilEngineeringProductivityApp(
         val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
           val currentUser = firebaseAuth.currentUser
           if (currentUser != null && !currentUser.isAnonymous) {
-            isGuestMode = false
-            isLoggedIn = true
-            resolvedViewModel.onAuthenticatedUserChanged(currentUser)
+            if (!isAuthFlowInProgress) {
+              isGuestMode = false
+              isLoggedIn = true
+              resolvedViewModel.onAuthenticatedUserChanged(currentUser)
+            }
+          } else if (!isGuestMode && !isAuthFlowInProgress && resolvedViewModel.sessionExpiredMessage != null) {
+            isLoggedIn = false
           }
         }
         auth?.addAuthStateListener(authListener)
@@ -6946,6 +7028,9 @@ fun CivilEngineeringProductivityApp(
         if (!loggedIn) {
           StartupLoginScreen(
             isDarkMode = resolvedViewModel.isDarkMode,
+            initialErrorMessage = resolvedViewModel.sessionExpiredMessage,
+            onConsumeInitialErrorMessage = { resolvedViewModel.consumeSessionExpiredMessage() },
+            onAuthFlowInProgressChange = { isAuthFlowInProgress = it },
             onAttemptLogin = { typedEmail, typedPassword ->
               val result = resolvedViewModel.attemptLogin(typedEmail, typedPassword)
               if (result == LoginValidationResult.SUCCESS) {
@@ -7254,6 +7339,9 @@ fun SibilCeAppIconBadge(
 @Composable
 fun StartupLoginScreen(
   isDarkMode: Boolean = currentGlassPalette().isDark,
+  initialErrorMessage: String? = null,
+  onConsumeInitialErrorMessage: () -> Unit = {},
+  onAuthFlowInProgressChange: (Boolean) -> Unit = {},
   onAttemptLogin: (String, String) -> LoginValidationResult = { _, _ -> LoginValidationResult.NO_ACCOUNT_FOUND },
   onFirebaseLoginSuccess: (email: String, displayName: String, password: String) -> Unit = { _, _, _ -> },
   onCheckUsernameRegistered: (String) -> Boolean = { false },
@@ -7265,6 +7353,7 @@ fun StartupLoginScreen(
 ) {
   val context = LocalContext.current
   val metrics = rememberResponsiveMetrics()
+  val authCoroutineScope = rememberCoroutineScope()
 
   // Mode toggle: false = "Sign In", true = "Sign Up"
   var isSignUpMode by rememberSaveable { mutableStateOf(false) }
@@ -7276,6 +7365,13 @@ fun StartupLoginScreen(
   var loginErrorMessage by rememberSaveable { mutableStateOf<String?>(null) }
   var loginSuccessMessage by rememberSaveable { mutableStateOf<String?>(null) }
   var showForgotPasswordDialog by rememberSaveable { mutableStateOf(false) }
+
+  LaunchedEffect(initialErrorMessage) {
+    if (!initialErrorMessage.isNullOrBlank()) {
+      loginErrorMessage = initialErrorMessage
+      onConsumeInitialErrorMessage()
+    }
+  }
 
   // Focus states for elevated glass input capsules
   var isFullNameFocused by remember { mutableStateOf(false) }
@@ -7306,33 +7402,109 @@ fun StartupLoginScreen(
       }
 
       isLoading = true
+      onAuthFlowInProgressChange(true)
       loginErrorMessage = null
       loginSuccessMessage = null
-      try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-          FirebaseApp.initializeApp(context)
-        }
-        ensureFirebaseInitialized(context)
-        FirebaseAuth.getInstance()
-          .signInWithEmailAndPassword(trimmedEmail, password)
-          .addOnSuccessListener { it ->
-            isLoading = false
-            val firebaseUser = it.user ?: FirebaseAuth.getInstance().currentUser
-            val resolvedEmail = firebaseUser?.email?.trim().orEmpty().ifBlank { trimmedEmail }
-            val resolvedDisplayName = firebaseUser?.displayName?.trim().orEmpty()
+
+      authCoroutineScope.launch {
+        var authenticatedUser: FirebaseUser? = null
+        var resolvedEmail = trimmedEmail
+        var resolvedDisplayName = fullName.trim()
+          .ifBlank { trimmedEmail.substringBefore("@").ifBlank { trimmedEmail } }
+
+        try {
+          withTimeout(12_000L) {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+              FirebaseApp.initializeApp(context)
+            }
+            ensureFirebaseInitialized(context)
+            val auth = FirebaseAuth.getInstance()
+            if (auth.currentUser != null) {
+              runCatching { auth.signOut() }
+            }
+
+            val authResult = auth
+              .signInWithEmailAndPassword(trimmedEmail, password)
+              .awaitFirebaseTask()
+            val firebaseUser = authResult.user ?: auth.currentUser
+              ?: throw IllegalStateException("Authentication succeeded, but no user session was returned.")
+
+            authenticatedUser = firebaseUser
+            resolvedEmail = firebaseUser.email?.trim().orEmpty().ifBlank { trimmedEmail }
+            resolvedDisplayName = firebaseUser.displayName?.trim().orEmpty()
               .ifBlank { fullName.trim() }
               .ifBlank { resolvedEmail.substringBefore("@").ifBlank { resolvedEmail } }
+
+            // Best-effort /users/{uid} Realtime Database profile & tier fetch inside the 12s window.
+            // Any failure or timeout here falls back to cached/default user data without blocking Dashboard login.
+            try {
+              val idToken = SibilRealtimeDbRest.fetchIdToken(firebaseUser, forceRefresh = false)
+              if (!idToken.isNullOrBlank()) {
+                val remotePayload = FirebaseRealtimeSyncGateway.pullSyncData(firebaseUser.uid, idToken)
+                val remoteProfileName = remotePayload?.settings?.profileName?.trim().orEmpty()
+                if (remoteProfileName.isNotBlank()) {
+                  resolvedDisplayName = remoteProfileName
+                }
+              }
+              SibilEntitlementManager.syncTierFromCloud(context)
+            } catch (profileErr: CancellationException) {
+              throw profileErr
+            } catch (profileErr: Throwable) {
+              Log.w("SibilAuth", "Post-login /users/${firebaseUser.uid} fetch failed; using cached/default data: ${profileErr.message}")
+            }
+          }
+
+          loginErrorMessage = null
+          loginSuccessMessage = null
+          onFirebaseLoginSuccess(resolvedEmail, resolvedDisplayName, password)
+        } catch (e: TimeoutCancellationException) {
+          val currentUser = authenticatedUser ?: runCatching {
+            FirebaseAuth.getInstance().currentUser?.takeIf { !it.isAnonymous }
+          }.getOrNull()
+          if (currentUser != null) {
+            val fallbackEmail = currentUser.email?.trim().orEmpty().ifBlank { resolvedEmail }
+            val fallbackDisplayName = currentUser.displayName?.trim().orEmpty()
+              .ifBlank { resolvedDisplayName }
+              .ifBlank { fallbackEmail.substringBefore("@").ifBlank { fallbackEmail } }
             loginErrorMessage = null
             loginSuccessMessage = null
-            onFirebaseLoginSuccess(resolvedEmail, resolvedDisplayName, password)
-          }
-          .addOnFailureListener { e ->
-            isLoading = false
+            onFirebaseLoginSuccess(fallbackEmail, fallbackDisplayName, password)
+          } else {
             loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
           }
-      } catch (e: Throwable) {
-        isLoading = false
-        loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
+        } catch (e: CancellationException) {
+          if (!isActive) throw e
+          val currentUser = authenticatedUser ?: runCatching {
+            FirebaseAuth.getInstance().currentUser?.takeIf { !it.isAnonymous }
+          }.getOrNull()
+          if (currentUser != null) {
+            val fallbackEmail = currentUser.email?.trim().orEmpty().ifBlank { resolvedEmail }
+            val fallbackDisplayName = currentUser.displayName?.trim().orEmpty()
+              .ifBlank { resolvedDisplayName }
+              .ifBlank { fallbackEmail.substringBefore("@").ifBlank { fallbackEmail } }
+            loginErrorMessage = null
+            loginSuccessMessage = null
+            onFirebaseLoginSuccess(fallbackEmail, fallbackDisplayName, password)
+          } else {
+            loginErrorMessage = "Sign in was canceled. Please try again."
+          }
+        } catch (e: Throwable) {
+          val currentUser = authenticatedUser
+          if (currentUser != null) {
+            val fallbackEmail = currentUser.email?.trim().orEmpty().ifBlank { resolvedEmail }
+            val fallbackDisplayName = currentUser.displayName?.trim().orEmpty()
+              .ifBlank { resolvedDisplayName }
+              .ifBlank { fallbackEmail.substringBefore("@").ifBlank { fallbackEmail } }
+            loginErrorMessage = null
+            loginSuccessMessage = null
+            onFirebaseLoginSuccess(fallbackEmail, fallbackDisplayName, password)
+          } else {
+            loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
+          }
+        } finally {
+          isLoading = false
+          onAuthFlowInProgressChange(false)
+        }
       }
     } else {
       val trimmedFullName = fullName.trim()
@@ -7353,45 +7525,44 @@ fun StartupLoginScreen(
       }
 
       isLoading = true
+      onAuthFlowInProgressChange(true)
       loginErrorMessage = null
       loginSuccessMessage = null
-      try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-          FirebaseApp.initializeApp(context)
-        }
-        ensureFirebaseInitialized(context)
-        FirebaseAuth.getInstance()
-          .createUserWithEmailAndPassword(trimmedEmail, password)
-          .addOnSuccessListener { it ->
+
+      authCoroutineScope.launch {
+        try {
+          val resolvedEmail = withTimeout(12_000L) {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+              FirebaseApp.initializeApp(context)
+            }
+            ensureFirebaseInitialized(context)
+            val auth = FirebaseAuth.getInstance()
+            val authResult = auth
+              .createUserWithEmailAndPassword(trimmedEmail, password)
+              .awaitFirebaseTask()
             val profileUpdate = UserProfileChangeRequest.Builder()
               .setDisplayName(trimmedFullName)
               .build()
-            it.user?.updateProfile(profileUpdate)
-            val resolvedEmail = it.user?.email?.trim().orEmpty().ifBlank { trimmedEmail }
-            isLoading = false
-            loginErrorMessage = null
-            loginSuccessMessage = null
-            Toast.makeText(context, "Account created successfully!", Toast.LENGTH_SHORT).show()
-            onCompleteSignUp(resolvedEmail, password, trimmedFullName, "")
+            runCatching { authResult.user?.updateProfile(profileUpdate) }
+            authResult.user?.email?.trim().orEmpty().ifBlank { trimmedEmail }
           }
-          .addOnFailureListener { e ->
-            isLoading = false
-            loginSuccessMessage = null
-            loginErrorMessage = when (e) {
-              is FirebaseAuthUserCollisionException -> "An account with this email already exists."
-              is FirebaseAuthWeakPasswordException -> "Password must be at least 6 characters."
-              is FirebaseAuthInvalidCredentialsException -> "Please enter a valid email address."
-              else -> "Registration failed: ${e.localizedMessage}"
-            }
-          }
-      } catch (e: Throwable) {
-        isLoading = false
-        loginSuccessMessage = null
-        loginErrorMessage = when (e) {
-          is FirebaseAuthUserCollisionException -> "An account with this email already exists."
-          is FirebaseAuthWeakPasswordException -> "Password must be at least 6 characters."
-          is FirebaseAuthInvalidCredentialsException -> "Please enter a valid email address."
-          else -> "Registration failed: ${e.localizedMessage}"
+          loginErrorMessage = null
+          loginSuccessMessage = null
+          Toast.makeText(context, "Account created successfully!", Toast.LENGTH_SHORT).show()
+          onCompleteSignUp(resolvedEmail, password, trimmedFullName, "")
+        } catch (e: TimeoutCancellationException) {
+          loginSuccessMessage = null
+          loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = true)
+        } catch (e: CancellationException) {
+          if (!isActive) throw e
+          loginSuccessMessage = null
+          loginErrorMessage = "Registration was canceled. Please try again."
+        } catch (e: Throwable) {
+          loginSuccessMessage = null
+          loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = true)
+        } finally {
+          isLoading = false
+          onAuthFlowInProgressChange(false)
         }
       }
     }

@@ -5,12 +5,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -126,27 +129,50 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.FinishReason
+import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.GroundingMetadata
+import com.google.firebase.ai.type.HarmBlockThreshold
+import com.google.firebase.ai.type.HarmCategory
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseStoppedException
+import com.google.firebase.ai.type.SafetySetting
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
 // ============================================================================
-// SIBIL AI • GLOBAL HOLOGRAPHIC GEMINI ASSISTANT
+// SIBIL AI • GLOBAL HOLOGRAPHIC GEMINI ASSISTANT (FIREBASE AI LOGIC)
+// - Official Firebase AI Logic SDK (`Firebase.ai` + App Check, zero bundled keys)
 // - Multi-Chat Thread Persistence (`sibil_gemini_sessions`)
-// - Live Google Search Grounding (`google_search`) + Clickable Source Pills
+// - Live Google Search Grounding (`Tool.googleSearch()`) + Clickable Sources & Search Entry Point
 // - Open-Topic Freedom + Strict Explicit Content Censorship (`safetySettings`)
 // - Plus Jakarta Sans Geometric Typography + Marked.js & KaTeX Rich Rendering
 // ============================================================================
@@ -221,6 +247,7 @@ data class GeminiMessage(
   val text: String,
   val imageBase64: String? = null,
   val sources: List<WebSource> = emptyList(),
+  val searchEntryPointHtml: String? = null,
   val isSafetyBlocked: Boolean = false,
   val timestamp: Long = System.currentTimeMillis()
 ) {
@@ -231,6 +258,9 @@ data class GeminiMessage(
     if (!imageBase64.isNullOrBlank()) put("imageBase64", imageBase64)
     if (sources.isNotEmpty()) {
       put("sources", JSONArray().apply { sources.forEach { put(it.toJsonObject()) } })
+    }
+    if (!searchEntryPointHtml.isNullOrBlank()) {
+      put("searchEntryPointHtml", searchEntryPointHtml)
     }
     if (isSafetyBlocked) put("isSafetyBlocked", true)
     put("timestamp", timestamp)
@@ -251,12 +281,14 @@ data class GeminiMessage(
           }
         }
       }
+      val searchHtml = obj.optString("searchEntryPointHtml").trim().takeIf { it.isNotEmpty() }
       return GeminiMessage(
         id = id,
         isUser = obj.optBoolean("isUser", false),
         text = text,
         imageBase64 = imageBase64,
         sources = parsedSources.distinctBy { it.uri },
+        searchEntryPointHtml = searchHtml,
         isSafetyBlocked = obj.optBoolean("isSafetyBlocked", false),
         timestamp = obj.optLong("timestamp", System.currentTimeMillis())
       )
@@ -307,12 +339,6 @@ data class StudyImageAttachment(
   val width: Int,
   val height: Int
 )
-
-internal enum class GroundingToolMode {
-  GOOGLE_SEARCH,
-  LEGACY_RETRIEVAL,
-  NONE
-}
 
 private val GoogleBlue = Color(0xFF4285F4)
 private val GoogleRed = Color(0xFFEA4335)
@@ -534,35 +560,33 @@ fun HolographicGeminiButton(
 }
 
 /**
- * Pure Android SDK / JDK Gemini REST & Multi-Chat Session Engine (`GeminiStudyClient`):
- * - Uses shared `resolveInjectedGeminiKeys(context)` pipeline.
+ * Official Firebase AI Logic (`Firebase.ai`) & Multi-Chat Session Engine (`GeminiStudyClient`):
+ * - Uses `GenerativeBackend.googleAI()` with App Check attestation (zero bundled API keys).
+ * - Uses `gemini-4-hydrogen` (`ThinkingLevel.LOW`) with automatic failover to `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`).
+ * - Enables live Google Search grounding (`Tool.googleSearch()`) and parses clickable citations + Search Entry Point.
  * - Persists multiple `GeminiChatThread` conversations in `SharedPreferences("sibil_gemini_sessions")`.
- * - Enables live Google Search grounding (`tools: [{"google_search": {}}]`) and parses clickable citations.
- * - Enforces strict Gemini API `safetySettings` + pre-flight explicit-content filter.
+ * - Enforces strict Gemini `safetySettings` + pre-flight explicit-content filter.
  */
 object GeminiStudyClient {
-  const val SIBIL_PREFS_NAME = "sibil_prefs"
-  const val PREFS_NAME = "sibil_app_offline_storage"
+  private const val TAG = "GeminiStudyClient"
   const val SESSIONS_PREFS_NAME = "sibil_gemini_sessions"
-  const val CUSTOM_KEY_PREF = "sibil_gemini_custom_key"
-  const val FLASHCARD_KEY_PREF = "saved_gemini_api_key"
   private const val THREADS_KEY = "threads_json"
   private const val ACTIVE_THREAD_ID_KEY = "active_thread_id"
   private const val MAX_PERSISTED_THREADS = 40
+  private const val MAX_INLINE_IMAGE_BYTES = 19 * 1024 * 1024
+
+  const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+  const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+  internal const val PRIMARY_TIMEOUT_MS = 25_000L
+  internal const val FALLBACK_TIMEOUT_MS = 35_000L
+
+  val MODEL_FALLBACK_ORDER = listOf(
+    PRIMARY_MODEL_NAME,
+    FALLBACK_MODEL_NAME
+  )
 
   const val SAFETY_REFUSAL_MESSAGE =
     "This topic is restricted by Sibil AI's explicit content safety policy."
-
-  @Volatile
-  internal var inMemoryCustomKey: String = ""
-
-  private val keyRotationCursor = AtomicInteger(0)
-
-  val MODEL_FALLBACK_ORDER = listOf(
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.8-flash"
-  )
 
   const val GENERAL_SYSTEM_INSTRUCTION =
     "You are Sibil AI, an intelligent, helpful assistant built into Sibil CE. Give users full freedom to ask about any topic—including Civil Engineering (MSTE, PSAD, HPGE, NSCP 2015, Surveying, Max Fajardo Estimating, Casio fx-570ES PLUS shortcuts), programming, science, history, writing, or general everyday questions. Use Google Search grounding for current or factual queries. However, you must strictly refuse and censor any sexually explicit, NSFW, pornographic, erotic, violent, self-harm, or hate-speech content. Formatting rules: Format responses cleanly with Markdown (### headings, **bold**, - bullet lists, tables, and --- horizontal rules). Always write mathematical notation using standard LaTeX delimiters: $ ... $ for inline symbols and units (e.g., $\\sigma$, $\\tau$, $\\text{MPa}$) and $$ ... $$ for standalone display equations (e.g., $$\\sigma = \\frac{P}{A}$$). Never replace $ with ¥."
@@ -574,88 +598,62 @@ object GeminiStudyClient {
     Regex("""\b(how\s+to\s+(commit\s+suicide|kill\s+myself|self[\s-]harm|make\s+a\s+bomb))\b""", RegexOption.IGNORE_CASE)
   )
 
+  private val TRANSIENT_HTTP_STATUS_REGEX = Regex("""\b(?:429|503|504)\b""")
+  private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("""\b(?:400|401|403)\b""")
+  private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+  )
+
+  private val sharedSafetySettings: List<SafetySetting> by lazy {
+    listOf(
+      SafetySetting(HarmCategory.SEXUALLY_EXPLICIT, HarmBlockThreshold.LOW_AND_ABOVE),
+      SafetySetting(HarmCategory.HATE_SPEECH, HarmBlockThreshold.MEDIUM_AND_ABOVE),
+      SafetySetting(HarmCategory.HARASSMENT, HarmBlockThreshold.MEDIUM_AND_ABOVE),
+      SafetySetting(HarmCategory.DANGEROUS_CONTENT, HarmBlockThreshold.MEDIUM_AND_ABOVE)
+    )
+  }
+
+  private fun createGenerativeModel(
+    modelName: String,
+    thinkingLevel: ThinkingLevel
+  ): GenerativeModel {
+    val ai = Firebase.ai(backend = GenerativeBackend.googleAI())
+    return ai.generativeModel(
+      modelName = modelName,
+      tools = listOf(Tool.googleSearch()),
+      safetySettings = sharedSafetySettings,
+      generationConfig = generationConfig {
+        thinkingConfig = thinkingConfig {
+          this.thinkingLevel = thinkingLevel
+        }
+      },
+      systemInstruction = content {
+        text(GENERAL_SYSTEM_INSTRUCTION)
+      }
+    )
+  }
+
+  private val primaryModel: GenerativeModel by lazy {
+    createGenerativeModel(modelName = PRIMARY_MODEL_NAME, thinkingLevel = ThinkingLevel.LOW)
+  }
+
+  private val fallbackModel: GenerativeModel by lazy {
+    createGenerativeModel(modelName = FALLBACK_MODEL_NAME, thinkingLevel = ThinkingLevel.MINIMAL)
+  }
+
   fun isExplicitOrRestrictedPrompt(prompt: String): Boolean {
     val clean = prompt.trim()
     if (clean.isEmpty()) return false
     return EXPLICIT_CONTENT_PATTERNS.any { it.containsMatchIn(clean) }
   }
-
-  fun getCustomApiKey(context: Context): String {
-    val memTokens = parseValidGeminiKeyTokens(inMemoryCustomKey)
-    if (memTokens.isNotEmpty()) return memTokens.joinToString(", ")
-
-    val appCtx = context.applicationContext ?: context
-    val sibilPrefs = appCtx.getSharedPreferences(SIBIL_PREFS_NAME, Context.MODE_PRIVATE)
-    val offlinePrefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    val candidates = listOf(
-      sibilPrefs.getString(CUSTOM_KEY_PREF, ""),
-      offlinePrefs.getString(CUSTOM_KEY_PREF, ""),
-      offlinePrefs.getString(FLASHCARD_KEY_PREF, ""),
-      sibilPrefs.getString(FLASHCARD_KEY_PREF, "")
-    )
-    for (raw in candidates) {
-      val valid = parseValidGeminiKeyTokens(raw.orEmpty())
-      if (valid.isNotEmpty()) {
-        return valid.joinToString(", ")
-      }
-    }
-    return ""
-  }
-
-  fun saveCustomApiKey(context: Context, key: String) {
-    val parsedTokens = parseValidGeminiKeyTokens(key)
-    val clean = if (parsedTokens.isNotEmpty()) {
-      parsedTokens.joinToString(",")
-    } else {
-      sanitizeSingleGeminiKeyToken(key)
-    }
-    inMemoryCustomKey = clean
-    val appCtx = context.applicationContext ?: context
-    val sibilPrefs = appCtx.getSharedPreferences(SIBIL_PREFS_NAME, Context.MODE_PRIVATE)
-    val offlinePrefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    if (clean.isEmpty()) {
-      sibilPrefs.edit()
-        .remove(CUSTOM_KEY_PREF)
-        .remove(FLASHCARD_KEY_PREF)
-        .commit()
-      offlinePrefs.edit()
-        .remove(CUSTOM_KEY_PREF)
-        .remove(FLASHCARD_KEY_PREF)
-        .commit()
-    } else {
-      sibilPrefs.edit()
-        .putString(CUSTOM_KEY_PREF, clean)
-        .putString(FLASHCARD_KEY_PREF, clean)
-        .commit()
-      offlinePrefs.edit()
-        .putString(CUSTOM_KEY_PREF, clean)
-        .putString(FLASHCARD_KEY_PREF, clean)
-        .commit()
-    }
-    ApiKeyManager.resetExhaustedKeys()
-  }
-
-  fun resetDefaultApiKey(context: Context) {
-    saveCustomApiKey(context, "")
-  }
-
-  fun getOrderedApiKeys(context: Context): List<String> = resolveAllGeminiApiKeys(context)
-
-  internal fun getRotatedApiKeys(context: Context): List<String> {
-    val overrideKeys = getSharedPersonalOverrideKeys(context)
-    val injectedPool = getSharedInjectedAndBuildConfigKeys()
-    val rotatedInjected = if (injectedPool.size <= 1) {
-      injectedPool
-    } else {
-      val start = (keyRotationCursor.getAndIncrement() and 0x7FFFFFFF) % injectedPool.size
-      injectedPool.drop(start) + injectedPool.take(start)
-    }
-    val combined = (overrideKeys + rotatedInjected).distinct()
-    return combined.ifEmpty { resolveAllGeminiApiKeys(context) }
-  }
-
-  fun hasConfiguredKey(context: Context): Boolean = resolveAllGeminiApiKeys(context).isNotEmpty()
 
   fun deriveAutoTitle(prompt: String, hasImage: Boolean = false): String {
     val collapsed = prompt.replace(Regex("\\s+"), " ").trim()
@@ -702,7 +700,7 @@ object GeminiStudyClient {
         }
       }.apply()
     } catch (e: Exception) {
-      Log.w("GeminiStudyClient", "Failed saving threads: ${e.message}")
+      Log.w(TAG, "Failed saving threads: ${e.message}")
     }
   }
 
@@ -779,7 +777,7 @@ object GeminiStudyClient {
         height = scaled.height
       )
     } catch (e: Exception) {
-      Log.e("GeminiStudyClient", "Image compression failed: ${e.message}", e)
+      Log.e(TAG, "Image compression failed: ${e.message}", e)
       null
     }
   }
@@ -789,249 +787,132 @@ object GeminiStudyClient {
     data class Failure(val errorMessage: String) : StudyAiCallResult()
   }
 
-  internal fun buildSafetySettingsArray(): JSONArray {
-    return JSONArray().apply {
-      put(
-        JSONObject().apply {
-          put("category", "HARM_CATEGORY_SEXUALLY_EXPLICIT")
-          put("threshold", "BLOCK_LOW_AND_ABOVE")
+  internal fun buildChatHistoryContent(history: List<GeminiMessage>): List<Content> {
+    return history
+      .filterNot { it.isSafetyBlocked }
+      .takeLast(10)
+      .filter { it.text.isNotBlank() }
+      .map { msg ->
+        content(role = if (msg.isUser) "user" else "model") {
+          text(msg.text)
         }
-      )
-      put(
-        JSONObject().apply {
-          put("category", "HARM_CATEGORY_HATE_SPEECH")
-          put("threshold", "BLOCK_MEDIUM_AND_ABOVE")
-        }
-      )
-      put(
-        JSONObject().apply {
-          put("category", "HARM_CATEGORY_HARASSMENT")
-          put("threshold", "BLOCK_MEDIUM_AND_ABOVE")
-        }
-      )
-      put(
-        JSONObject().apply {
-          put("category", "HARM_CATEGORY_DANGEROUS_CONTENT")
-          put("threshold", "BLOCK_MEDIUM_AND_ABOVE")
-        }
-      )
-    }
+      }
   }
 
-  internal fun buildGenerateContentPayload(
-    userPrompt: String,
-    history: List<GeminiMessage>,
-    imageBase64: String?,
-    groundingMode: GroundingToolMode = GroundingToolMode.GOOGLE_SEARCH
-  ): JSONObject {
-    val contentsArray = JSONArray()
-    val recentTurns = history.filterNot { it.isSafetyBlocked }.takeLast(10)
-    for (msg in recentTurns) {
-      if (msg.text.isNotBlank()) {
-        contentsArray.put(
-          JSONObject().apply {
-            put("role", if (msg.isUser) "user" else "model")
-            put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
-          }
-        )
-      }
-    }
-
-    val currentParts = JSONArray().apply {
-      put(JSONObject().put("text", userPrompt))
-      if (!imageBase64.isNullOrBlank()) {
-        put(
-          JSONObject().put(
-            "inline_data",
-            JSONObject().apply {
-              put("mime_type", "image/jpeg")
-              put("data", imageBase64)
-            }
-          )
-        )
-      }
-    }
-    contentsArray.put(
-      JSONObject().apply {
-        put("role", "user")
-        put("parts", currentParts)
-      }
-    )
-
-    return JSONObject().apply {
-      put(
-        "system_instruction",
-        JSONObject().put("parts", JSONArray().put(JSONObject().put("text", GENERAL_SYSTEM_INSTRUCTION)))
-      )
-      put("contents", contentsArray)
-      put("safetySettings", buildSafetySettingsArray())
-      when (groundingMode) {
-        GroundingToolMode.GOOGLE_SEARCH -> {
-          put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+  internal fun extractWebSources(metadata: GroundingMetadata?): List<WebSource> {
+    if (metadata == null) return emptyList()
+    return metadata.groundingChunks
+      .mapNotNull { chunk ->
+        val web = chunk.web ?: return@mapNotNull null
+        val uri = web.uri?.trim().orEmpty()
+        if (!uri.startsWith("http://") && !uri.startsWith("https://")) {
+          return@mapNotNull null
         }
-        GroundingToolMode.LEGACY_RETRIEVAL -> {
-          put("tools", JSONArray().put(JSONObject().put("googleSearchRetrieval", JSONObject())))
-        }
-        GroundingToolMode.NONE -> {
-          // Omit tools when model does not support search grounding
-        }
-      }
-    }
-  }
-
-  internal fun detectSafetyBlock(root: JSONObject): Boolean {
-    val promptBlock = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty().trim()
-    if (promptBlock.isNotEmpty()) return true
-    val candidates = root.optJSONArray("candidates") ?: return false
-    if (candidates.length() == 0) return false
-    val finishReason = candidates.optJSONObject(0)?.optString("finishReason").orEmpty().uppercase(Locale.US)
-    return finishReason == "SAFETY" ||
-      finishReason == "PROHIBITED_CONTENT" ||
-      finishReason == "SPII" ||
-      finishReason == "BLOCKLIST"
-  }
-
-  internal fun parseGroundingSources(root: JSONObject): List<WebSource> {
-    return try {
-      val candidates = root.optJSONArray("candidates") ?: return emptyList()
-      if (candidates.length() == 0) return emptyList()
-      val metadata = candidates.optJSONObject(0)?.optJSONObject("groundingMetadata") ?: return emptyList()
-      val chunks = metadata.optJSONArray("groundingChunks") ?: return emptyList()
-      buildList {
-        for (i in 0 until chunks.length()) {
-          val webObj = chunks.optJSONObject(i)?.optJSONObject("web")
-          val parsed = WebSource.fromJsonObject(webObj)
-          if (parsed != null && (parsed.uri.startsWith("http://") || parsed.uri.startsWith("https://"))) {
-            add(parsed)
+        val title = web.title?.trim().orEmpty().ifEmpty {
+          try {
+            URL(uri).host.ifBlank { "Web Source" }
+          } catch (_: Exception) {
+            "Web Source"
           }
         }
-      }.distinctBy { it.uri }
-    } catch (_: Exception) {
-      emptyList()
-    }
-  }
-
-  private fun extractCandidateText(root: JSONObject): String {
-    return try {
-      val candidates = root.optJSONArray("candidates") ?: return ""
-      if (candidates.length() == 0) return ""
-      val parts = candidates.optJSONObject(0)
-        ?.optJSONObject("content")
-        ?.optJSONArray("parts") ?: return ""
-      val rawJoined = buildString {
-        for (i in 0 until parts.length()) {
-          val textPart = parts.optJSONObject(i)?.optString("text").orEmpty()
-          if (textPart.isNotEmpty()) {
-            if (isNotEmpty()) append('\n')
-            append(textPart)
-          }
-        }
-      }.trim()
-      normalizeAiLatexDelimiters(rawJoined)
-    } catch (_: Exception) {
-      ""
-    }
-  }
-
-  private fun extractErrorMessage(rawErrorJson: String): String {
-    return try {
-      val root = JSONObject(rawErrorJson)
-      root.optJSONObject("error")?.optString("message").orEmpty().ifBlank { rawErrorJson.take(180) }
-    } catch (_: Exception) {
-      rawErrorJson.take(180).ifBlank { "Request rejected" }
-    }
-  }
-
-  private fun executeGenerateRequest(
-    endpoint: String,
-    payloadJson: String
-  ): Pair<Int, String> {
-    var conn: HttpURLConnection? = null
-    return try {
-      conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        connectTimeout = 20_000
-        readTimeout = 45_000
-        doInput = true
-        doOutput = true
-        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        WebSource(title = title, uri = uri)
       }
-      conn.outputStream.use { os ->
-        os.write(payloadJson.toByteArray(Charsets.UTF_8))
-      }
-      val status = conn.responseCode
-      val body = try {
-        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-        stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-      } catch (_: Exception) {
-        ""
-      }
-      status to body
-    } finally {
-      conn?.disconnect()
+      .distinctBy { it.uri }
+  }
+
+  internal fun extractSearchEntryPointHtml(metadata: GroundingMetadata?): String? {
+    return metadata?.searchEntryPoint?.renderedContent?.trim()?.takeIf { it.isNotEmpty() }
+  }
+
+  internal fun isSafetyFinishReason(finishReason: FinishReason?): Boolean {
+    return finishReason == FinishReason.SAFETY ||
+      finishReason == FinishReason.PROHIBITED_CONTENT ||
+      finishReason == FinishReason.SPII ||
+      finishReason == FinishReason.BLOCKLIST
+  }
+
+  internal fun classifyTransientServerMessage(rawMessage: String): Boolean {
+    val message = rawMessage.lowercase(Locale.US)
+    if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+      return false
     }
+    return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+      TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
   }
 
-  internal fun isInvalidApiKeyError(status: Int, apiMsg: String): Boolean {
-    if (status == 401) return true
-    if (status != 400 && status != 403) return false
-    return apiMsg.contains("API key not valid", ignoreCase = true) ||
-      apiMsg.contains("API_KEY_INVALID", ignoreCase = true) ||
-      apiMsg.contains("API key expired", ignoreCase = true) ||
-      apiMsg.contains("invalid api key", ignoreCase = true)
+  internal fun isTransientAiFailure(e: Exception): Boolean {
+    if (e is RequestTimeoutException || e is QuotaExceededException) {
+      return true
+    }
+    if (e is ServerException) {
+      return classifyTransientServerMessage(e.message.orEmpty())
+    }
+    return false
   }
 
-  internal fun formatFriendlyFailureMessage(
-    sawQuotaOrRateLimit: Boolean,
-    sawAuthOrKeyError: Boolean,
-    sawNetworkError: Boolean,
-    lastStatus: Int,
-    rawDetail: String
-  ): String {
-    val sanitizedDetail = rawDetail.replace(Regex("""https?://\S+"""), "").trim()
+  internal fun formatSdkFailureMessage(error: Throwable): String {
+    if (error is TimeoutCancellationException || error is RequestTimeoutException) {
+      return "Sibil AI took too long to respond. Please check your connection and try again."
+    }
+    if (error is QuotaExceededException) {
+      return "Sibil AI is experiencing high demand right now. Please try again in a few moments."
+    }
+    val raw = error.localizedMessage.orEmpty()
+    val lower = raw.lowercase(Locale.US)
+    val sanitizedDetail = raw.replace(Regex("""https?://\S+"""), "").trim()
     return when {
-      sawQuotaOrRateLimit ->
-        "Sibil AI is temporarily busy (high traffic across available Gemini models and keys). Please try again in a few seconds, or paste a personal Gemini API key in Settings (⚙)."
-      sawAuthOrKeyError ->
-        "Unable to verify the Gemini API key. Tap the Settings (⚙) icon at the top right to check or add a valid Gemini API key."
-      sawNetworkError ->
+      "app check" in lower || "403" in lower ->
+        "Firebase App Check verification failed for Sibil AI. Please restart the app or verify your connection and try again."
+      "quota" in lower || "resource_exhausted" in lower || "429" in lower || "too many requests" in lower ->
+        "Sibil AI is temporarily busy due to high traffic. Please try again in a few seconds."
+      "network" in lower || "unable to resolve host" in lower || "timeout" in lower || "connect" in lower ->
         "Unable to reach Sibil AI right now. Please check your internet connection and try again."
-      lastStatus > 0 ->
-        "Sibil AI could not complete your request right now (HTTP $lastStatus). Please try again in a moment."
       sanitizedDetail.isNotBlank() ->
-        "Sibil AI could not complete your request right now. Please try again in a moment."
+        "Sibil AI could not complete your request: $sanitizedDetail"
       else ->
         "Unable to reach Sibil AI right now. Please try again in a moment."
     }
+  }
+
+  private suspend fun <T> runWithFallback(
+    block: suspend (GenerativeModel) -> T
+  ): T {
+    try {
+      return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+    } catch (e: TimeoutCancellationException) {
+      currentCoroutineContext().ensureActive()
+      Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back to $FALLBACK_MODEL_NAME", e)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      if (!isTransientAiFailure(e)) {
+        throw e
+      }
+      Log.w(TAG, "Primary model hit transient error; falling back to $FALLBACK_MODEL_NAME", e)
+    }
+    return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+  }
+
+  private fun decodeSafeBitmap(imageBase64: String?): Bitmap? {
+    if (imageBase64.isNullOrBlank()) return null
+    val bytes = try {
+      Base64.decode(imageBase64, Base64.DEFAULT)
+    } catch (_: Exception) {
+      return null
+    }
+    if (bytes.isEmpty() || bytes.size > MAX_INLINE_IMAGE_BYTES) return null
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
   }
 
   suspend fun generateReply(
     context: Context,
     userPrompt: String,
     history: List<GeminiMessage>,
-    imageBase64: String?
-  ): StudyAiCallResult = withContext(Dispatchers.IO) {
-    val rotatedKeys = getRotatedApiKeys(context).ifEmpty {
-      resolveAllGeminiApiKeys(context)
-    }
-    generateReplyWithExecutor(
-      apiKeys = rotatedKeys,
-      userPrompt = userPrompt,
-      history = history,
-      imageBase64 = imageBase64,
-      requestExecutor = ::executeGenerateRequest
-    )
-  }
-
-  internal suspend fun generateReplyWithExecutor(
-    apiKeys: List<String>,
-    userPrompt: String,
-    history: List<GeminiMessage>,
     imageBase64: String?,
-    requestExecutor: (endpoint: String, payloadJson: String) -> Pair<Int, String>
-  ): StudyAiCallResult {
+    onStreamingText: ((String) -> Unit)? = null
+  ): StudyAiCallResult = withContext(Dispatchers.IO) {
     if (isExplicitOrRestrictedPrompt(userPrompt)) {
-      return StudyAiCallResult.Success(
+      return@withContext StudyAiCallResult.Success(
         GeminiMessage(
           isUser = false,
           text = SAFETY_REFUSAL_MESSAGE,
@@ -1040,117 +921,107 @@ object GeminiStudyClient {
       )
     }
 
-    if (apiKeys.isEmpty()) {
-      return StudyAiCallResult.Failure(
-        "No Gemini API key configured yet. Tap the Settings (⚙) icon at the top right to add your Gemini API key."
-      )
+    val attachedBitmap = decodeSafeBitmap(imageBase64)
+    val chatHistory = buildChatHistoryContent(history)
+    val promptContent = content("user") {
+      if (attachedBitmap != null) {
+        image(attachedBitmap)
+      }
+      text(userPrompt)
     }
 
-    val invalidKeys = mutableSetOf<String>()
-    var sawQuotaOrRateLimit = false
-    var sawAuthOrKeyError = false
-    var sawNetworkError = false
-    var lastStatus = 0
-    var lastError = ""
+    try {
+      val generatedMessage = runWithFallback { model ->
+        val accumulatedText = StringBuilder()
+        val collectedSources = LinkedHashMap<String, WebSource>()
+        var searchEntryHtml: String? = null
+        var blockedBySafety = false
 
-    for (model in MODEL_FALLBACK_ORDER) {
-      for (apiKey in apiKeys) {
-        if (invalidKeys.contains(apiKey)) continue
+        if (onStreamingText != null) {
+          withContext(Dispatchers.Main.immediate) { onStreamingText("") }
+        }
 
-        val endpoint =
-          "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=$apiKey"
-        val toolModes = listOf(
-          GroundingToolMode.GOOGLE_SEARCH,
-          GroundingToolMode.NONE
-        )
+        val responseFlow = if (chatHistory.isEmpty()) {
+          model.generateContentStream(promptContent)
+        } else {
+          model.startChat(history = chatHistory).sendMessageStream(promptContent)
+        }
 
-        for (toolMode in toolModes) {
-          try {
-            val payloadJson = buildGenerateContentPayload(
-              userPrompt = userPrompt,
-              history = history,
-              imageBase64 = imageBase64,
-              groundingMode = toolMode
-            ).toString()
+        responseFlow.collect { chunk ->
+          if (chunk.promptFeedback?.blockReason != null) {
+            blockedBySafety = true
+          }
+          val firstCandidate = chunk.candidates.firstOrNull()
+          if (isSafetyFinishReason(firstCandidate?.finishReason)) {
+            blockedBySafety = true
+          }
 
-            val (status, body) = requestExecutor(endpoint, payloadJson)
-            if (status in 200..299) {
-              val root = JSONObject(body)
-              if (detectSafetyBlock(root)) {
-                return StudyAiCallResult.Success(
-                  GeminiMessage(
-                    isUser = false,
-                    text = SAFETY_REFUSAL_MESSAGE,
-                    isSafetyBlocked = true
-                  )
-                )
-              }
-              val candidateText = extractCandidateText(root)
-              if (candidateText.isNotBlank()) {
-                val sources = parseGroundingSources(root)
-                return StudyAiCallResult.Success(
-                  GeminiMessage(
-                    isUser = false,
-                    text = candidateText,
-                    sources = sources
-                  )
-                )
-              } else {
-                lastStatus = status
-                lastError = "Empty response returned by $model."
-                Log.w("GeminiStudyClient", lastError)
-                break
-              }
-            } else {
-              val apiMsg = extractErrorMessage(body)
-              lastStatus = status
-              lastError = "HTTP $status ($model): $apiMsg"
-              Log.w("GeminiStudyClient", "Attempt failed: $lastError [toolMode=$toolMode]")
-
-              if (isInvalidApiKeyError(status, apiMsg)) {
-                sawAuthOrKeyError = true
-                invalidKeys.add(apiKey)
-                break
-              }
-
-              if (status == 429 ||
-                apiMsg.contains("quota", ignoreCase = true) ||
-                apiMsg.contains("RESOURCE_EXHAUSTED", ignoreCase = true)
-              ) {
-                sawQuotaOrRateLimit = true
-              } else if (status == 403) {
-                sawAuthOrKeyError = true
-              }
-
-              // If google_search grounding failed with HTTP 400, 429, or 403, immediately retry once without tools
-              val shouldRetryWithoutTools = toolMode == GroundingToolMode.GOOGLE_SEARCH &&
-                (status == 400 || status == 429 || status == 403)
-              if (shouldRetryWithoutTools) {
-                continue
-              }
-
-              // Continue smoothly to the next API key / fallback model on 429, 404, 403, 503, etc.
-              break
+          val metadata = firstCandidate?.groundingMetadata
+          if (metadata != null) {
+            extractWebSources(metadata).forEach { src ->
+              collectedSources[src.uri] = src
             }
-          } catch (e: Exception) {
-            sawNetworkError = true
-            lastError = e.localizedMessage ?: "Connection failed"
-            Log.w("GeminiStudyClient", "Network exception on $model: $lastError")
-            break
+            extractSearchEntryPointHtml(metadata)?.let { html ->
+              searchEntryHtml = html
+            }
+          }
+
+          val delta = chunk.text
+          if (!delta.isNullOrEmpty()) {
+            accumulatedText.append(delta)
+            if (onStreamingText != null) {
+              val snapshot = normalizeAiLatexDelimiters(accumulatedText.toString())
+              withContext(Dispatchers.Main.immediate) { onStreamingText(snapshot) }
+            }
           }
         }
-      }
-    }
 
-    return StudyAiCallResult.Failure(
-      formatFriendlyFailureMessage(
-        sawQuotaOrRateLimit = sawQuotaOrRateLimit,
-        sawAuthOrKeyError = sawAuthOrKeyError,
-        sawNetworkError = sawNetworkError,
-        lastStatus = lastStatus,
-        rawDetail = lastError
-      )
-    )
+        if (blockedBySafety) {
+          GeminiMessage(
+            isUser = false,
+            text = SAFETY_REFUSAL_MESSAGE,
+            isSafetyBlocked = true
+          )
+        } else {
+          val finalText = normalizeAiLatexDelimiters(accumulatedText.toString().trim())
+          if (finalText.isBlank()) {
+            throw IllegalStateException("Sibil AI returned an empty response. Please try again.")
+          }
+          GeminiMessage(
+            isUser = false,
+            text = finalText,
+            sources = collectedSources.values.toList(),
+            searchEntryPointHtml = searchEntryHtml
+          )
+        }
+      }
+
+      StudyAiCallResult.Success(generatedMessage)
+    } catch (e: TimeoutCancellationException) {
+      Log.e(TAG, "Firebase AI generation timed out after fallback attempt", e)
+      StudyAiCallResult.Failure(formatSdkFailureMessage(e))
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: ResponseStoppedException) {
+      val reason = e.response.candidates.firstOrNull()?.finishReason
+      if (isSafetyFinishReason(reason) || e.response.promptFeedback?.blockReason != null) {
+        StudyAiCallResult.Success(
+          GeminiMessage(
+            isUser = false,
+            text = SAFETY_REFUSAL_MESSAGE,
+            isSafetyBlocked = true
+          )
+        )
+      } else {
+        Log.e(TAG, "Firebase AI response stopped early: $reason", e)
+        StudyAiCallResult.Failure(formatSdkFailureMessage(e))
+      }
+    } catch (e: Exception) {
+      Log.e(TAG, "Firebase AI generation failed", e)
+      StudyAiCallResult.Failure(formatSdkFailureMessage(e))
+    } finally {
+      attachedBitmap?.recycle()
+    }
   }
 }
 
@@ -1194,15 +1065,25 @@ private class AiMessageHeightJsBridge(
   private val onHeightUpdate: (Float) -> Unit
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
+  @Volatile
+  private var released = false
 
   @JavascriptInterface
   fun onHeightChanged(heightDp: Float) {
+    if (released) return
     if (heightDp.isFinite() && heightDp > 0f) {
       val clamped = heightDp.coerceIn(24f, 16000f)
       mainHandler.post {
-        onHeightUpdate(clamped)
+        if (!released) {
+          onHeightUpdate(clamped)
+        }
       }
     }
+  }
+
+  fun release() {
+    released = true
+    mainHandler.removeCallbacksAndMessages(null)
   }
 }
 
@@ -1279,6 +1160,16 @@ fun AiRichTextView(
 
   val renderHolder = remember { AiRenderStateHolder() }
 
+  val bridge = remember {
+    AiMessageHeightJsBridge { newHeightDp ->
+      AiMessageHeightCache.put(latestCacheKey, newHeightDp)
+      if (!hasJsHeight || abs(renderedHeightDp - newHeightDp) >= 1f) {
+        renderedHeightDp = newHeightDp
+        hasJsHeight = true
+      }
+    }
+  }
+
   Box(
     modifier = modifier
       .fillMaxWidth()
@@ -1297,6 +1188,9 @@ fun AiRichTextView(
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isHapticFeedbackEnabled = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+            }
 
             settings.apply {
               javaScriptEnabled = true
@@ -1315,13 +1209,6 @@ fun AiRichTextView(
               allowUniversalAccessFromFileURLs = false
             }
 
-            val bridge = AiMessageHeightJsBridge { newHeightDp ->
-              AiMessageHeightCache.put(latestCacheKey, newHeightDp)
-              if (!hasJsHeight || abs(renderedHeightDp - newHeightDp) >= 1f) {
-                renderedHeightDp = newHeightDp
-                hasJsHeight = true
-              }
-            }
             addJavascriptInterface(bridge, "AndroidBridge")
 
             webViewClient = object : WebViewClient() {
@@ -1341,7 +1228,7 @@ fun AiRichTextView(
 
               override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (view == null) return
+                if (view == null || webViewInitFailed) return
                 renderHolder.isPageLoaded = true
                 val signature = "${latestMarkdown}\u0000${latestDark}"
                 renderHolder.lastRenderedSignature = signature
@@ -1349,6 +1236,25 @@ fun AiRichTextView(
                   buildRenderAiMessageJavascript(latestMarkdown, latestDark),
                   null
                 )
+              }
+
+              override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+              ): Boolean {
+                Log.w("AiRichTextView", "WebView renderer process gone (didCrash=${detail?.didCrash()})")
+                bridge.release()
+                renderHolder.isPageLoaded = false
+                renderHolder.lastRenderedSignature = null
+                hasJsHeight = false
+                webViewInitFailed = true
+                runCatching {
+                  (view?.parent as? ViewGroup)?.removeView(view)
+                  view?.stopLoading()
+                  view?.removeJavascriptInterface("AndroidBridge")
+                  view?.destroy()
+                }
+                return true
               }
             }
 
@@ -1371,6 +1277,7 @@ fun AiRichTextView(
         }
       },
       onRelease = { view ->
+        bridge.release()
         val webView = view as? WebView ?: return@AndroidView
         renderHolder.isPageLoaded = false
         renderHolder.lastRenderedSignature = null
@@ -1397,6 +1304,169 @@ fun AiRichTextView(
   }
 }
 
+internal fun wrapSearchEntryPointHtmlDocument(
+  renderedHtml: String,
+  isDarkTheme: Boolean
+): String {
+  val textColor = if (isDarkTheme) "#E2E8F0" else "#1E293B"
+  return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8"/>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0"/>
+      <style>
+        html, body {
+          margin: 0;
+          padding: 0;
+          background: transparent !important;
+          color: $textColor;
+          font-family: sans-serif;
+          overflow-x: auto;
+          overflow-y: hidden;
+        }
+      </style>
+    </head>
+    <body>
+      <div id="sep-root">$renderedHtml</div>
+      <script>
+        (function() {
+          function notifyHeight() {
+            var h = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+            if (window.SearchEntryBridge && h > 0) {
+              window.SearchEntryBridge.onHeightChanged(h);
+            }
+          }
+          window.addEventListener('load', notifyHeight);
+          if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(notifyHeight).observe(document.body);
+          }
+          setTimeout(notifyHeight, 80);
+        })();
+      </script>
+    </body>
+    </html>
+  """.trimIndent()
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun SearchEntryPointBanner(
+  renderedHtml: String,
+  isDarkTheme: Boolean,
+  uriHandler: androidx.compose.ui.platform.UriHandler,
+  modifier: Modifier = Modifier
+) {
+  if (LocalInspectionMode.current) return
+  var heightDp by remember(renderedHtml, isDarkTheme) { mutableFloatStateOf(52f) }
+  var webViewInitFailed by remember { mutableStateOf(false) }
+  val wrappedHtml = remember(renderedHtml, isDarkTheme) {
+    wrapSearchEntryPointHtmlDocument(renderedHtml, isDarkTheme)
+  }
+
+  if (webViewInitFailed) return
+
+  val bridge = remember(renderedHtml, isDarkTheme) {
+    AiMessageHeightJsBridge { newHeight ->
+      if (abs(heightDp - newHeight) >= 1f) {
+        heightDp = newHeight.coerceIn(36f, 220f)
+      }
+    }
+  }
+
+  Box(
+    modifier = modifier
+      .fillMaxWidth()
+      .height(heightDp.dp)
+  ) {
+    AndroidView(
+      modifier = Modifier.fillMaxSize(),
+      factory = { ctx ->
+        try {
+          WebView(ctx).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+            }
+            settings.apply {
+              javaScriptEnabled = true
+              allowFileAccess = false
+              allowContentAccess = false
+              setSupportZoom(false)
+              builtInZoomControls = false
+              displayZoomControls = false
+            }
+            addJavascriptInterface(bridge, "SearchEntryBridge")
+            webViewClient = object : WebViewClient() {
+              override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+              ): Boolean {
+                val url = request?.url?.toString().orEmpty()
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                  runCatching { uriHandler.openUri(url) }
+                  return true
+                }
+                return url != "about:blank"
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                val target = url.orEmpty()
+                if (target.startsWith("http://") || target.startsWith("https://")) {
+                  runCatching { uriHandler.openUri(target) }
+                  return true
+                }
+                return target != "about:blank"
+              }
+
+              override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+              ): Boolean {
+                Log.w("SearchEntryPointBanner", "WebView renderer process gone (didCrash=${detail?.didCrash()})")
+                bridge.release()
+                webViewInitFailed = true
+                runCatching {
+                  (view?.parent as? ViewGroup)?.removeView(view)
+                  view?.stopLoading()
+                  view?.removeJavascriptInterface("SearchEntryBridge")
+                  view?.destroy()
+                }
+                return true
+              }
+            }
+            tag = wrappedHtml
+            loadDataWithBaseURL("https://www.google.com/", wrappedHtml, "text/html", "UTF-8", null)
+          }
+        } catch (_: Throwable) {
+          webViewInitFailed = true
+          View(ctx)
+        }
+      },
+      update = { view ->
+        val webView = view as? WebView ?: return@AndroidView
+        if (webView.tag != wrappedHtml) {
+          webView.tag = wrappedHtml
+          webView.loadDataWithBaseURL("https://www.google.com/", wrappedHtml, "text/html", "UTF-8", null)
+        }
+      },
+      onRelease = { view ->
+        bridge.release()
+        val webView = view as? WebView ?: return@AndroidView
+        runCatching {
+          webView.stopLoading()
+          webView.removeJavascriptInterface("SearchEntryBridge")
+          webView.destroy()
+        }
+      }
+    )
+  }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun GeminiStudyHelperScreen(
@@ -1419,16 +1489,8 @@ internal fun GeminiStudyHelperScreen(
   var pendingAttachment by remember { mutableStateOf<StudyImageAttachment?>(null) }
   var isCompressingImage by remember { mutableStateOf(false) }
   var isGenerating by remember { mutableStateOf(false) }
-  var isApiSettingsOpen by remember { mutableStateOf(false) }
+  var streamingText by remember { mutableStateOf("") }
   var isSavedChatsSheetOpen by remember { mutableStateOf(false) }
-  var keyConfigVersion by remember { mutableStateOf(0) }
-  var customKeyDraft by remember {
-    mutableStateOf(GeminiStudyClient.getCustomApiKey(context).ifBlank { DEFAULT_GEMINI_API_KEY })
-  }
-  val activeKeyList = remember(keyConfigVersion, viewModel.savedGeminiApiKey) {
-    resolveAllGeminiApiKeys(context)
-  }
-  val hasReadyKey = activeKeyList.isNotEmpty()
 
   var savedThreads by remember {
     mutableStateOf(GeminiStudyClient.loadThreads(context))
@@ -1516,19 +1578,27 @@ internal fun GeminiStudyHelperScreen(
 
     promptInput = ""
     pendingAttachment = null
+    streamingText = ""
     isGenerating = true
 
     val targetThreadId = updatedBeforeCall.id
     val priorHistory = updatedBeforeCall.messages.dropLast(1)
 
     scope.launch {
-      val result = GeminiStudyClient.generateReply(
-        context = context,
-        userPrompt = effectivePrompt,
-        history = priorHistory,
-        imageBase64 = attachmentSnapshot?.base64Jpeg
-      )
-      isGenerating = false
+      val result = try {
+        GeminiStudyClient.generateReply(
+          context = context,
+          userPrompt = effectivePrompt,
+          history = priorHistory,
+          imageBase64 = attachmentSnapshot?.base64Jpeg,
+          onStreamingText = { partial ->
+            streamingText = partial
+          }
+        )
+      } finally {
+        isGenerating = false
+        streamingText = ""
+      }
 
       val assistantMessage = when (result) {
         is GeminiStudyClient.StudyAiCallResult.Success -> result.message
@@ -1769,6 +1839,17 @@ internal fun GeminiStudyHelperScreen(
           }
         }
       }
+
+      if (!msg.searchEntryPointHtml.isNullOrBlank()) {
+        SearchEntryPointBanner(
+          renderedHtml = msg.searchEntryPointHtml,
+          isDarkTheme = palette.isDark,
+          uriHandler = uriHandler,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("study_ai_search_entry_point_${msg.id}")
+        )
+      }
     }
   }
 
@@ -1831,24 +1912,62 @@ internal fun GeminiStudyHelperScreen(
               elevation = 4.dp,
               modifier = Modifier.fillMaxWidth()
             ) {
-              Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-              ) {
-                CircularProgressIndicator(
-                  modifier = Modifier.size(20.dp),
-                  strokeWidth = 2.4.dp,
-                  color = Color(0xFF38BDF8)
-                )
-                Text(
-                  text = "Sibil AI is thinking...",
-                  style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = SibilAiSansFamily,
-                    fontWeight = FontWeight.SemiBold
-                  ),
-                  color = palette.textSecondary
-                )
+              if (streamingText.isBlank()) {
+                Row(
+                  modifier = Modifier.padding(14.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.4.dp,
+                    color = Color(0xFF38BDF8)
+                  )
+                  Text(
+                    text = "Sibil AI is thinking...",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                      fontFamily = SibilAiSansFamily,
+                      fontWeight = FontWeight.SemiBold
+                    ),
+                    color = palette.textSecondary
+                  )
+                }
+              } else {
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    SibilAiLogo(modifier = Modifier.size(20.dp))
+                    Text(
+                      text = "Sibil AI",
+                      style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = SibilAiSansFamily,
+                        fontWeight = FontWeight.Bold
+                      ),
+                      color = palette.textPrimary
+                    )
+                    CircularProgressIndicator(
+                      modifier = Modifier.size(14.dp),
+                      strokeWidth = 2.dp,
+                      color = Color(0xFF38BDF8)
+                    )
+                  }
+                  Text(
+                    text = streamingText,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                      fontFamily = SibilAiSansFamily,
+                      fontSize = 14.5.sp,
+                      lineHeight = 21.5.sp
+                    ),
+                    color = palette.textPrimary
+                  )
+                }
               }
             }
           }
@@ -2115,10 +2234,6 @@ internal fun GeminiStudyHelperScreen(
             modifier = Modifier
               .size(22.dp)
               .clip(CircleShape)
-              .clickable {
-                customKeyDraft = GeminiStudyClient.getCustomApiKey(context).ifBlank { DEFAULT_GEMINI_API_KEY }
-                isApiSettingsOpen = true
-              }
               .testTag("study_ai_status_dot"),
             contentAlignment = Alignment.Center
           ) {
@@ -2126,12 +2241,12 @@ internal fun GeminiStudyHelperScreen(
               modifier = Modifier
                 .size(6.dp)
                 .clip(CircleShape)
-                .background(if (hasReadyKey) GoogleGreen else Color(0xFFF59E0B))
+                .background(GoogleGreen)
             )
           }
         }
 
-        // Right Cluster: Subtle Tinted + New Chat Pill & Borderless Settings Button
+        // Right Cluster: Subtle Tinted + New Chat Pill
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2168,22 +2283,6 @@ internal fun GeminiStudyHelperScreen(
                 softWrap = false
               )
             }
-          }
-
-          IconButton(
-            onClick = {
-              customKeyDraft = GeminiStudyClient.getCustomApiKey(context).ifBlank { DEFAULT_GEMINI_API_KEY }
-              isApiSettingsOpen = true
-            },
-            modifier = Modifier
-              .size(36.dp)
-              .testTag("study_ai_settings_button")
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.Settings,
-              contentDescription = "Gemini API Key Settings",
-              tint = palette.textPrimary
-            )
           }
         }
       }
@@ -2391,192 +2490,5 @@ internal fun GeminiStudyHelperScreen(
       }
     }
 
-    // Clean 1-Field "Paste Gemini API Key" Bottom Sheet (Tappable via Status Dot or Settings)
-    if (isApiSettingsOpen) {
-      val connectionLabel = if (hasReadyKey) "Cloud AI Ready" else "Add API Key"
-      val keySheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-      ModalBottomSheet(
-        onDismissRequest = { isApiSettingsOpen = false },
-        sheetState = keySheetState,
-        containerColor = palette.dialogSurface,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
-      ) {
-        MaterialTheme(
-          colorScheme = MaterialTheme.colorScheme,
-          shapes = MaterialTheme.shapes,
-          typography = SibilAiTypography
-        ) {
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .navigationBarsPadding()
-              .imePadding()
-              .padding(horizontal = 20.dp)
-              .padding(bottom = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                SibilAiLogo(modifier = Modifier.size(22.dp))
-                Text(
-                  text = "Paste Gemini API Key",
-                  style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = SibilAiSansFamily,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                  ),
-                  color = palette.textPrimary
-                )
-              }
-
-              RecessedGlassPill(
-                isDarkMode = palette.isDark,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-              ) {
-                Box(
-                  modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (hasReadyKey) GoogleGreen else Color(0xFFF59E0B))
-                )
-                Text(
-                  text = connectionLabel,
-                  fontFamily = SibilAiSansFamily,
-                  fontWeight = FontWeight.SemiBold,
-                  fontSize = 11.5.sp,
-                  color = palette.textPrimary
-                )
-              }
-            }
-
-            OutlinedTextField(
-              value = customKeyDraft,
-              onValueChange = { customKeyDraft = it },
-              label = { Text("Gemini API Key", fontFamily = SibilAiSansFamily) },
-              placeholder = { Text("AIzaSy...", fontFamily = SibilAiSansFamily) },
-              textStyle = TextStyle(fontFamily = SibilAiSansFamily, fontSize = 14.5.sp),
-              singleLine = true,
-              shape = RoundedCornerShape(14.dp),
-              colors = sibilOutlinedTextFieldColors(),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("study_ai_custom_key_input")
-            )
-
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              OutlinedButton(
-                onClick = {
-                  val clipText = clipboardManager.getText()?.text
-                  if (!clipText.isNullOrBlank()) {
-                    val parsed = parseValidGeminiKeyTokens(clipText)
-                    customKeyDraft = if (parsed.isNotEmpty()) {
-                      parsed.joinToString(", ")
-                    } else {
-                      sanitizeSingleGeminiKeyToken(clipText)
-                    }
-                  } else {
-                    Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
-                  }
-                },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                  .weight(1f)
-                  .heightIn(min = 44.dp)
-                  .testTag("study_ai_paste_clipboard_button")
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.ContentPaste,
-                  contentDescription = null,
-                  modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  "Paste from Clipboard",
-                  fontFamily = SibilAiSansFamily,
-                  fontSize = 12.sp,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-
-              OutlinedButton(
-                onClick = {
-                  GeminiStudyClient.resetDefaultApiKey(context)
-                  viewModel.saveGeminiApiKey("")
-                  customKeyDraft = DEFAULT_GEMINI_API_KEY
-                  keyConfigVersion++
-                  Toast.makeText(
-                    context,
-                    "Reset to built-in Cloud AI key pool",
-                    Toast.LENGTH_SHORT
-                  ).show()
-                },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                  .heightIn(min = 44.dp)
-                  .testTag("study_ai_reset_default_key_button")
-              ) {
-                Text("Reset Default", fontFamily = SibilAiSansFamily, fontSize = 12.sp)
-              }
-            }
-
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.End,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              TextButton(
-                onClick = { isApiSettingsOpen = false },
-                modifier = Modifier.heightIn(min = 48.dp)
-              ) {
-                Text("Cancel", fontFamily = SibilAiSansFamily, color = palette.textSecondary)
-              }
-              Spacer(modifier = Modifier.width(8.dp))
-              Button(
-                onClick = {
-                  val parsedTokens = parseValidGeminiKeyTokens(customKeyDraft)
-                  val sanitized = if (parsedTokens.isNotEmpty()) {
-                    parsedTokens.joinToString(",")
-                  } else {
-                    sanitizeSingleGeminiKeyToken(customKeyDraft)
-                  }
-                  GeminiStudyClient.saveCustomApiKey(context, sanitized)
-                  viewModel.saveGeminiApiKey(sanitized)
-                  customKeyDraft = sanitized.ifBlank { DEFAULT_GEMINI_API_KEY }
-                  keyConfigVersion++
-                  isApiSettingsOpen = false
-                  Toast.makeText(
-                    context,
-                    if (sanitized.isNotBlank()) "Gemini API key saved" else "Using built-in Cloud AI key pool",
-                    Toast.LENGTH_SHORT
-                  ).show()
-                },
-                colors = ButtonDefaults.buttonColors(
-                  containerColor = GoogleBlue,
-                  contentColor = Color.White
-                ),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                  .heightIn(min = 48.dp)
-                  .testTag("study_ai_save_key_button")
-              ) {
-                Text("Save Key", fontFamily = SibilAiSansFamily, fontWeight = FontWeight.Bold)
-              }
-            }
-          }
-        }
-      }
-    }
   }
 }

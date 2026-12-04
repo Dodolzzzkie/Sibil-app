@@ -19,19 +19,6 @@ android {
     versionCode = 105
     versionName = "1.0.5"
 
-    val ciEnvKeys = listOfNotNull(
-      System.getenv("GEMINI_API_KEYS"),
-      System.getenv("GEMINI_KEYS"),
-      System.getenv("GEMINI_API_KEY")
-    )
-      .joinToString(",")
-      .replace("\"", "")
-      .replace("'", "")
-      .replace("\n", ",")
-      .replace("\r", "")
-      .trim()
-    buildConfigField("String", "CI_INJECTED_GEMINI_KEYS", "\"$ciEnvKeys\"")
-
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -102,6 +89,12 @@ android {
   }
 }
 
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+  compilerOptions {
+    freeCompilerArgs.add("-Xskip-metadata-version-check")
+  }
+}
+
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
 secrets {
   propertiesFileName = ".env"
@@ -132,10 +125,13 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.coroutines.android)
 
-  // Official Firebase BoM & Unversioned KTX Artifacts
-  implementation(platform("com.google.firebase:firebase-bom:33.5.1"))
-  implementation("com.google.firebase:firebase-auth-ktx")
-  implementation("com.google.firebase:firebase-firestore-ktx")
+  // Official Firebase BoM & Unversioned Artifacts
+  implementation(platform(libs.firebase.bom))
+  implementation(libs.firebase.auth)
+  implementation(libs.firebase.firestore)
+  implementation(libs.firebase.ai)
+  implementation(libs.firebase.appcheck.recaptcha)
+  implementation(libs.firebase.appcheck.debug)
 
   // Google Sign-In & Credential Manager
   implementation(libs.androidx.credentials)

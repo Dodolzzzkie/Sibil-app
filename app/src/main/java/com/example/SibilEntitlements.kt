@@ -70,6 +70,7 @@ import com.example.ui.theme.JetBrainsMonoFamily
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -382,6 +383,8 @@ object SibilEntitlementManager {
         saveCachedTier(context = context, tier = mergedTier, uid = uid, isDemoOverride = false)
       }
       mergedTier
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Throwable) {
       Log.w("SibilEntitlements", "Cloud tier sync skipped/offline: ${e.message}")
       localTier
