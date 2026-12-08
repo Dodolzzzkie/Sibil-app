@@ -109,6 +109,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -402,6 +403,7 @@ import com.example.ui.theme.CanvaDarkColorScheme
 import com.example.ui.theme.CanvaLightColorScheme
 import com.example.ui.theme.JetBrainsMonoFamily
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.material.icons.filled.Functions
 import androidx.compose.material.icons.filled.Search
@@ -7120,9 +7122,21 @@ fun CivilEngineeringProductivityApp(
 @Composable
 fun SibilCeAppIconBadge(
   modifier: Modifier = Modifier,
-  size: Dp = 64.dp
+  size: Dp = 64.dp,
+  cornerRadius: Dp = (size.value * 0.28f).dp,
+  borderStroke: BorderStroke? = null
 ) {
-  val badgeShape = RoundedCornerShape((size.value * 0.28f).dp)
+  val badgeShape = RoundedCornerShape(cornerRadius)
+  val resolvedBorder = borderStroke ?: BorderStroke(
+    width = 1.4.dp,
+    brush = Brush.linearGradient(
+      colors = listOf(
+        Color.White.copy(alpha = 0.78f),
+        Color(0xFF38BDF8).copy(alpha = 0.45f),
+        Color(0xFF0F172A).copy(alpha = 0.60f)
+      )
+    )
+  )
   Box(
     modifier = modifier
       .size(size)
@@ -7134,14 +7148,7 @@ fun SibilCeAppIconBadge(
       )
       .clip(badgeShape)
       .border(
-        width = 1.4.dp,
-        brush = Brush.linearGradient(
-          colors = listOf(
-            Color.White.copy(alpha = 0.78f),
-            Color(0xFF38BDF8).copy(alpha = 0.45f),
-            Color(0xFF0F172A).copy(alpha = 0.60f)
-          )
-        ),
+        border = resolvedBorder,
         shape = badgeShape
       )
       .testTag("sibil_ce_app_icon_badge")
@@ -7568,73 +7575,65 @@ fun StartupLoginScreen(
     }
   }
 
+  val screenBackgroundBrush = remember {
+    Brush.verticalGradient(
+      colors = listOf(
+        Color(0xFF061019),
+        Color(0xFF0B1A27),
+        Color(0xFF07121C)
+      )
+    )
+  }
   val glassCardShape = RoundedCornerShape(24.dp)
-  val glassCardBackgroundBrush = if (isDarkMode) {
-    Brush.linearGradient(
-      colors = listOf(
-        Color(0xFF1E293B).copy(alpha = 0.48f),
-        Color(0xFF0F172A).copy(alpha = 0.38f),
-        Color(0xFF1E293B).copy(alpha = 0.44f)
-      )
-    )
-  } else {
-    Brush.linearGradient(
-      colors = listOf(
-        Color.White.copy(alpha = 0.62f),
-        Color(0xFFF1F5F9).copy(alpha = 0.46f),
-        Color.White.copy(alpha = 0.56f)
-      )
-    )
-  }
-  val glassCardSheenOverlay = if (isDarkMode) {
-    Brush.verticalGradient(
-      colors = listOf(
-        Color.White.copy(alpha = 0.09f),
-        Color.Transparent
-      )
-    )
-  } else {
-    Brush.verticalGradient(
-      colors = listOf(
-        Color.White.copy(alpha = 0.24f),
-        Color.Transparent
-      )
-    )
-  }
-
-  val glassCardBorderStroke = if (isDarkMode) {
+  val glassCardFill = Color(0xFF0E1E2D).copy(alpha = 0.78f)
+  val glassCardBorderStroke = remember {
     BorderStroke(
       width = 1.dp,
-      brush = Brush.linearGradient(
+      brush = Brush.verticalGradient(
         colors = listOf(
-          Color.White.copy(alpha = 0.32f),
-          Color.White.copy(alpha = 0.12f),
-          Color.White.copy(alpha = 0.04f)
-        )
-      )
-    )
-  } else {
-    BorderStroke(
-      width = 1.2.dp,
-      brush = Brush.linearGradient(
-        colors = listOf(
-          Color.White.copy(alpha = 0.95f),
-          Color.White.copy(alpha = 0.45f),
-          Color(0xFF94A3B8).copy(alpha = 0.25f)
+          Color.White.copy(alpha = 0.14f),
+          Color.White.copy(alpha = 0.03f)
         )
       )
     )
   }
 
-  val titleTextColor = if (isDarkMode) Color.White else Color(0xFF0F172A)
-  val subtitleTextColor = if (isDarkMode) Color(0xFF94A3B8) else Color(0xFF475569)
+  val signInTabTextColor by animateColorAsState(
+    targetValue = if (!isSignUpMode) Color(0xFFF8FAFC) else Color(0xFF94A3B8),
+    animationSpec = tween(durationMillis = 200),
+    label = "signInTabTextColor"
+  )
+  val signUpTabTextColor by animateColorAsState(
+    targetValue = if (isSignUpMode) Color(0xFFF8FAFC) else Color(0xFF94A3B8),
+    animationSpec = tween(durationMillis = 200),
+    label = "signUpTabTextColor"
+  )
 
-  LiquidGlassAppBackground(
-    isDarkMode = isDarkMode,
+  Box(
     modifier = modifier
       .fillMaxSize()
+      .background(brush = screenBackgroundBrush)
       .testTag("startup_login_screen")
   ) {
+    // Soft low-opacity ambient radial cyan glow centered behind the upper brand header
+    Canvas(modifier = Modifier.fillMaxSize()) {
+      val glowRadius = maxOf(size.width * 0.72f, 360f)
+      val glowCenter = Offset(size.width * 0.5f, size.height * 0.19f)
+      drawCircle(
+        brush = Brush.radialGradient(
+          colors = listOf(
+            Color(0xFF1E6B96).copy(alpha = 0.18f),
+            Color(0xFF1E6B96).copy(alpha = 0.05f),
+            Color.Transparent
+          ),
+          center = glowCenter,
+          radius = glowRadius
+        ),
+        radius = glowRadius,
+        center = glowCenter
+      )
+    }
+
     Column(
       modifier = Modifier
         .fillMaxWidth()
@@ -7643,119 +7642,96 @@ fun StartupLoginScreen(
         .windowInsetsPadding(WindowInsets.safeDrawing)
         .imePadding()
         .verticalScroll(rememberScrollState())
-        .padding(horizontal = 20.dp, vertical = 18.dp),
+        .padding(horizontal = 20.dp, vertical = 20.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(18.dp)
+      verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-      // 1. Clean Emblem Header: Custom SibilCeAppIconBadge() paired with "Sibil CE" and "Civil Engineering Board Companion"
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp)
+      // 1. Centered Brand Header: 80.dp emblem with soft diffused cyan glow + "Sibil AI"
+      Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
       ) {
-        SibilCeAppIconBadge()
-
-        Column(
-          modifier = Modifier.weight(1f),
-          verticalArrangement = Arrangement.spacedBy(3.dp)
+        Box(
+          contentAlignment = Alignment.Center
         ) {
-          Text(
-            text = "Sibil CE",
-            style = MaterialTheme.typography.headlineLarge.copy(
-              fontFamily = AppleSansFamily,
-              fontSize = 27.sp,
-              lineHeight = 32.sp,
-              fontWeight = FontWeight.Bold,
-              letterSpacing = (-0.6).sp
-            ),
-            color = titleTextColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.testTag("login_app_title")
-          )
+          Canvas(modifier = Modifier.size(144.dp)) {
+            val radius = size.minDimension * 0.5f
+            drawCircle(
+              brush = Brush.radialGradient(
+                colors = listOf(
+                  Color(0xFF1E6B96).copy(alpha = 0.34f),
+                  Color(0xFF38BDF8).copy(alpha = 0.12f),
+                  Color.Transparent
+                ),
+                center = center,
+                radius = radius
+              ),
+              radius = radius,
+              center = center
+            )
+          }
 
-          Text(
-            text = "Civil Engineering Board Companion",
-            style = MaterialTheme.typography.bodyMedium.copy(
-              fontFamily = AppleSansFamily,
-              fontSize = 13.5.sp,
-              fontWeight = FontWeight.Medium,
-              letterSpacing = (-0.1).sp
-            ),
-            color = subtitleTextColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.testTag("login_app_slogan")
+          SibilCeAppIconBadge(
+            size = 80.dp,
+            cornerRadius = 20.dp,
+            borderStroke = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f))
           )
         }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Text(
+          text = "Sibil AI",
+          style = MaterialTheme.typography.headlineLarge.copy(
+            fontFamily = AppleSansFamily,
+            fontSize = 26.sp,
+            lineHeight = 32.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.3).sp
+          ),
+          color = Color(0xFFF1F5F9),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.testTag("login_app_title")
+        )
       }
 
-      // 2. Main visionOS Translucent Frosted Acrylic Glass Slab
+      // 2. Harmonized Frosted Slate-Navy Glass Auth Card
       Box(
         modifier = Modifier
           .fillMaxWidth()
-          .let { mod ->
-            if (!isDarkMode) {
-              mod.shadow(
-                elevation = 10.dp,
-                shape = glassCardShape,
-                ambientColor = Color(0xFF0284C7).copy(alpha = 0.14f),
-                spotColor = Color(0xFF334155).copy(alpha = 0.16f)
-              )
-            } else {
-              mod
-            }
-          }
           .clip(glassCardShape)
-          .background(brush = glassCardBackgroundBrush)
-          .background(brush = glassCardSheenOverlay)
+          .background(color = glassCardFill)
           .border(border = glassCardBorderStroke, shape = glassCardShape)
       ) {
         Column(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(
-              horizontal = metrics.scaledDp(20),
-              vertical = metrics.scaledDp(22)
-            ),
+            .padding(metrics.scaledDp(22)),
           horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(metrics.scaledDp(14))
+          verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-          // RecessedGlassPill Mode Switcher (Sign In | Sign Up)
-          val pillTrackFill = if (isDarkMode) {
-            Color.Black.copy(alpha = 0.28f)
-          } else {
-            Color(0xFF0F172A).copy(alpha = 0.07f)
-          }
-          val pillTrackBorder = if (isDarkMode) {
-            Color.White.copy(alpha = 0.14f)
-          } else {
-            Color.White.copy(alpha = 0.68f)
-          }
-          val inactiveTabTextColor = if (isDarkMode) Color(0xFF94A3B8) else Color(0xFF475569)
+          // Smooth Segmented Mode Switcher (Sign In | Sign Up)
+          val trackShape = RoundedCornerShape(16.dp)
+          val indicatorShape = RoundedCornerShape(12.dp)
 
           BoxWithConstraints(
             modifier = Modifier
               .fillMaxWidth()
               .height(48.dp)
-              .clip(RoundedCornerShape(50))
-              .background(pillTrackFill)
+              .clip(trackShape)
+              .background(Color(0xFF08131E))
               .border(
                 width = 1.dp,
-                color = pillTrackBorder,
-                shape = RoundedCornerShape(50)
+                color = Color.White.copy(alpha = 0.06f),
+                shape = trackShape
               )
               .padding(4.dp)
           ) {
             val segmentWidth = maxWidth / 2f
             val indicatorOffset by animateDpAsState(
               targetValue = if (isSignUpMode) segmentWidth else 0.dp,
-              animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow
-              ),
+              animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
               label = "authSegmentSlideOffset"
             )
 
@@ -7764,22 +7740,16 @@ fun StartupLoginScreen(
                 .offset(x = indicatorOffset)
                 .width(segmentWidth)
                 .fillMaxHeight()
-                .shadow(
-                  elevation = 8.dp,
-                  shape = RoundedCornerShape(50),
-                  ambientColor = Color(0xFF38BDF8).copy(alpha = 0.40f),
-                  spotColor = Color(0xFF0284C7).copy(alpha = 0.45f)
-                )
-                .clip(RoundedCornerShape(50))
+                .clip(indicatorShape)
                 .background(
                   brush = Brush.horizontalGradient(
-                    colors = listOf(Color(0xFF0284C7), Color(0xFF38BDF8))
+                    colors = listOf(Color(0xFF38A3E8), Color(0xFF2176C7))
                   )
                 )
                 .border(
                   width = 1.dp,
-                  color = Color.White.copy(alpha = 0.55f),
-                  shape = RoundedCornerShape(50)
+                  color = Color.White.copy(alpha = 0.16f),
+                  shape = indicatorShape
                 )
             )
 
@@ -7788,7 +7758,7 @@ fun StartupLoginScreen(
                 modifier = Modifier
                   .weight(1f)
                   .fillMaxHeight()
-                  .clip(RoundedCornerShape(50))
+                  .clip(indicatorShape)
                   .clickable(enabled = !isLoading) {
                     isSignUpMode = false
                     loginErrorMessage = null
@@ -7799,10 +7769,11 @@ fun StartupLoginScreen(
                 Text(
                   text = "Sign In",
                   style = MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = AppleSansFamily,
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.SemiBold
                   ),
-                  color = if (!isSignUpMode) Color.White else inactiveTabTextColor
+                  color = signInTabTextColor
                 )
               }
 
@@ -7810,7 +7781,7 @@ fun StartupLoginScreen(
                 modifier = Modifier
                   .weight(1f)
                   .fillMaxHeight()
-                  .clip(RoundedCornerShape(50))
+                  .clip(indicatorShape)
                   .clickable(enabled = !isLoading) {
                     isSignUpMode = true
                     loginErrorMessage = null
@@ -7822,227 +7793,229 @@ fun StartupLoginScreen(
                 Text(
                   text = "Sign Up",
                   style = MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = AppleSansFamily,
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.SemiBold
                   ),
-                  color = if (isSignUpMode) Color.White else inactiveTabTextColor
+                  color = signUpTabTextColor
                 )
               }
             }
           }
 
-          GlassHairlineDivider(isDarkMode = isDarkMode)
+          // Smooth Mode Transition Container for Form Fields, Forgot Password, and Status Banners
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .animateContentSize(animationSpec = tween(durationMillis = 250)),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+          ) {
+            // Prominent Soft Success Message
+            loginSuccessMessage?.let { successText ->
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF10B981).copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.42f)),
+                modifier = Modifier.fillMaxWidth()
+              ) {
+                Text(
+                  text = successText,
+                  style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                  ),
+                  color = Color(0xFF6EE7B7),
+                  textAlign = TextAlign.Center,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("login_success_text")
+                )
+              }
+            }
 
-          // Prominent Frosted Glass Success Message
-          loginSuccessMessage?.let { successText ->
-            Surface(
-              shape = RoundedCornerShape(14.dp),
-              color = Color(0xFF10B981).copy(alpha = if (isDarkMode) 0.16f else 0.14f),
-              border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.50f)),
-              modifier = Modifier.fillMaxWidth()
+            // Sign Up Field 1: Full Name / Nickname
+            AnimatedVisibility(
+              visible = isSignUpMode,
+              enter = expandVertically(animationSpec = tween(220)) + fadeIn(animationSpec = tween(220)),
+              exit = shrinkVertically(animationSpec = tween(200)) + fadeOut(animationSpec = tween(180))
             ) {
-              Text(
-                text = successText,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.Bold
+              AuthGlassInputField(
+                value = fullName,
+                onValueChange = {
+                  fullName = it
+                  if (loginErrorMessage != null) loginErrorMessage = null
+                },
+                label = "Full Name / Nickname",
+                placeholder = "Engr. Juan Dela Cruz",
+                leadingIcon = Icons.Default.Badge,
+                isFocused = isFullNameFocused,
+                onFocusChange = { isFullNameFocused = it },
+                keyboardOptions = KeyboardOptions(
+                  capitalization = KeyboardCapitalization.Words,
+                  keyboardType = KeyboardType.Text,
+                  imeAction = ImeAction.Next
                 ),
-                color = if (isDarkMode) Color(0xFF6EE7B7) else Color(0xFF047857),
-                textAlign = TextAlign.Center,
+                metrics = metrics,
                 modifier = Modifier
                   .fillMaxWidth()
-                  .padding(horizontal = 12.dp, vertical = 10.dp)
-                  .testTag("login_success_text")
+                  .testTag("signup_full_name_input")
               )
             }
-          }
 
-          // Sign Up Field 1: Full Name / Nickname
-          AnimatedVisibility(
-            visible = isSignUpMode,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
-          ) {
-            GlassElevatedInputCapsule(
-              value = fullName,
+            // Email Address Field
+            AuthGlassInputField(
+              value = email,
               onValueChange = {
-                fullName = it
+                email = it
                 if (loginErrorMessage != null) loginErrorMessage = null
               },
-              label = "Full Name / Nickname",
-              placeholder = "Engr. Juan Dela Cruz",
-              leadingIcon = Icons.Default.Badge,
-              isFocused = isFullNameFocused,
-              onFocusChange = { isFullNameFocused = it },
-              isDarkMode = isDarkMode,
+              label = "Email Address",
+              placeholder = "scholar@university.edu",
+              leadingIcon = Icons.Default.Email,
+              isFocused = isEmailFocused,
+              onFocusChange = { isEmailFocused = it },
               keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Words,
-                keyboardType = KeyboardType.Text,
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Email,
                 imeAction = ImeAction.Next
               ),
               metrics = metrics,
               modifier = Modifier
                 .fillMaxWidth()
-                .testTag("signup_full_name_input")
+                .testTag("login_username_input")
             )
-          }
 
-          // Recessed Glass Email Address Field
-          GlassElevatedInputCapsule(
-            value = email,
-            onValueChange = {
-              email = it
-              if (loginErrorMessage != null) loginErrorMessage = null
-            },
-            label = "Email Address",
-            placeholder = "scholar@university.edu",
-            leadingIcon = Icons.Default.Email,
-            isFocused = isEmailFocused,
-            onFocusChange = { isEmailFocused = it },
-            isDarkMode = isDarkMode,
-            keyboardOptions = KeyboardOptions(
-              capitalization = KeyboardCapitalization.None,
-              autoCorrectEnabled = false,
-              keyboardType = KeyboardType.Email,
-              imeAction = ImeAction.Next
-            ),
-            metrics = metrics,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("login_username_input")
-          )
+            // Password Field
+            AuthGlassInputField(
+              value = password,
+              onValueChange = {
+                password = it
+                if (loginErrorMessage != null) loginErrorMessage = null
+              },
+              label = "Password",
+              placeholder = if (isSignUpMode) "At least 6 characters" else "Enter your password",
+              leadingIcon = Icons.Default.Lock,
+              isFocused = isPasswordFocused,
+              onFocusChange = { isPasswordFocused = it },
+              isPassword = true,
+              isPasswordVisible = isPasswordVisible,
+              onTogglePasswordVisibility = { isPasswordVisible = !isPasswordVisible },
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done
+              ),
+              keyboardActions = KeyboardActions(
+                onDone = { handlePrimaryAuthAction() }
+              ),
+              metrics = metrics,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("login_password_input")
+            )
 
-          // Recessed Glass Password Field
-          GlassElevatedInputCapsule(
-            value = password,
-            onValueChange = {
-              password = it
-              if (loginErrorMessage != null) loginErrorMessage = null
-            },
-            label = "Password",
-            placeholder = if (isSignUpMode) "At least 6 characters" else "Enter your password",
-            leadingIcon = Icons.Default.Lock,
-            isFocused = isPasswordFocused,
-            onFocusChange = { isPasswordFocused = it },
-            isDarkMode = isDarkMode,
-            isPassword = true,
-            isPasswordVisible = isPasswordVisible,
-            onTogglePasswordVisibility = { isPasswordVisible = !isPasswordVisible },
-            keyboardOptions = KeyboardOptions(
-              capitalization = KeyboardCapitalization.None,
-              keyboardType = KeyboardType.Password,
-              imeAction = ImeAction.Done
-            ),
-            keyboardActions = KeyboardActions(
-              onDone = { handlePrimaryAuthAction() }
-            ),
-            metrics = metrics,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("login_password_input")
-          )
-
-          // "Forgot Password?" Trigger on Sign-In Screen (hidden in Sign Up mode)
-          AnimatedVisibility(
-            visible = !isSignUpMode,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
-          ) {
-            Box(
-              modifier = Modifier.fillMaxWidth(),
-              contentAlignment = Alignment.CenterEnd
+            // "Forgot Password?" Trigger on Sign-In Screen (hidden in Sign Up mode)
+            AnimatedVisibility(
+              visible = !isSignUpMode,
+              enter = expandVertically(animationSpec = tween(220)) + fadeIn(animationSpec = tween(220)),
+              exit = shrinkVertically(animationSpec = tween(200)) + fadeOut(animationSpec = tween(180))
             ) {
-              val forgotPasswordAccent = if (isDarkMode) Color(0xFF38BDF8) else Color(0xFF0284C7)
-              Text(
-                text = "Forgot Password?",
-                style = MaterialTheme.typography.labelLarge.copy(
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.SemiBold
-                ),
-                color = forgotPasswordAccent,
-                modifier = Modifier
-                  .clip(RoundedCornerShape(50))
-                  .clickable(enabled = !isLoading) {
-                    loginErrorMessage = null
-                    showForgotPasswordDialog = true
-                  }
-                  .padding(horizontal = 8.dp, vertical = 4.dp)
-                  .testTag("forgot_password_button")
-              )
+              Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.CenterEnd
+              ) {
+                Text(
+                  text = "Forgot Password?",
+                  style = MaterialTheme.typography.labelLarge.copy(
+                    fontFamily = AppleSansFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                  ),
+                  color = Color(0xFF38BDF8).copy(alpha = 0.90f),
+                  modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = !isLoading) {
+                      loginErrorMessage = null
+                      showForgotPasswordDialog = true
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("forgot_password_button")
+                )
+              }
+            }
+
+            // Red Frosted Glass Error Badge
+            loginErrorMessage?.let { errorText ->
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFFEF4444).copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.44f)),
+                modifier = Modifier.fillMaxWidth()
+              ) {
+                Text(
+                  text = errorText,
+                  style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                  ),
+                  color = Color(0xFFFCA5A5),
+                  textAlign = TextAlign.Center,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("login_error_text")
+                )
+              }
             }
           }
 
-          // Red Frosted Glass Error Badge
-          loginErrorMessage?.let { errorText ->
-            Surface(
-              shape = RoundedCornerShape(14.dp),
-              color = Color(0xFFEF4444).copy(alpha = if (isDarkMode) 0.16f else 0.12f),
-              border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.50f)),
-              modifier = Modifier.fillMaxWidth()
-            ) {
-              Text(
-                text = errorText,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.Bold
-                ),
-                color = if (isDarkMode) Color(0xFFFCA5A5) else Color(0xFFB91C1C),
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(horizontal = 12.dp, vertical = 9.dp)
-                  .testTag("login_error_text")
-              )
-            }
-          }
-
-          Spacer(modifier = Modifier.height(2.dp))
-
-          // Primary Action Pill Button ("Sign In" / "Create Account")
-          val primaryPillShape = RoundedCornerShape(50)
+          // Primary Action Button ("Sign In →" / "Sign Up →")
+          val primaryButtonShape = RoundedCornerShape(16.dp)
           val buttonBrush = if (isLoading) {
             Brush.horizontalGradient(
               colors = listOf(
-                Color(0xFF0284C7).copy(alpha = 0.65f),
-                Color(0xFF2563EB).copy(alpha = 0.65f)
+                Color(0xFF2B95E6).copy(alpha = 0.65f),
+                Color(0xFF1B64C2).copy(alpha = 0.65f)
               )
             )
           } else {
             Brush.horizontalGradient(
-              colors = listOf(Color(0xFF0284C7), Color(0xFF2563EB))
+              colors = listOf(Color(0xFF2B95E6), Color(0xFF1B64C2))
             )
           }
 
           Box(
             modifier = Modifier
               .fillMaxWidth()
-              .height(metrics.scaledDp(52))
+              .height(52.dp)
               .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
               }
               .shadow(
-                elevation = if (isLoading) 4.dp else 14.dp,
-                shape = primaryPillShape,
-                ambientColor = Color(0xFF0284C7).copy(alpha = 0.45f),
-                spotColor = Color(0xFF2563EB).copy(alpha = 0.45f)
+                elevation = if (isLoading) 2.dp else 10.dp,
+                shape = primaryButtonShape,
+                ambientColor = Color(0xFF1B64C2).copy(alpha = 0.34f),
+                spotColor = Color(0xFF2B95E6).copy(alpha = 0.34f)
               )
-              .clip(primaryPillShape)
+              .clip(primaryButtonShape)
               .background(brush = buttonBrush)
               .border(
                 width = 1.dp,
                 brush = Brush.verticalGradient(
                   listOf(
-                    Color.White.copy(alpha = 0.55f),
-                    Color.White.copy(alpha = 0.10f)
+                    Color.White.copy(alpha = 0.24f),
+                    Color.White.copy(alpha = 0.04f)
                   )
                 ),
-                shape = primaryPillShape
+                shape = primaryButtonShape
               )
               .clickable(
                 enabled = !isLoading,
                 interactionSource = primaryButtonInteraction,
-                indication = null,
+                indication = LocalIndication.current,
                 onClick = { handlePrimaryAuthAction() }
               )
               .testTag("login_submit_button"),
@@ -8050,7 +8023,7 @@ fun StartupLoginScreen(
           ) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp)
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
               if (isLoading) {
                 CircularProgressIndicator(
@@ -8060,7 +8033,7 @@ fun StartupLoginScreen(
                 )
               }
               Text(
-                text = if (isSignUpMode) "Create Account" else "Sign In",
+                text = if (isSignUpMode) "Sign Up" else "Sign In",
                 style = MaterialTheme.typography.labelLarge.copy(
                   fontFamily = AppleSansFamily,
                   fontSize = 15.5.sp,
@@ -8073,7 +8046,7 @@ fun StartupLoginScreen(
               )
               if (!isLoading) {
                 Icon(
-                  imageVector = Icons.Filled.ArrowForward,
+                  imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                   contentDescription = null,
                   tint = Color.White,
                   modifier = Modifier.size(18.dp)
@@ -8084,39 +8057,39 @@ fun StartupLoginScreen(
         }
       }
 
-      // 3. RecessedGlassPill for "Continue as Offline Scholar →" directly below the main Auth card
-      val guestPillTextColor = if (isDarkMode) Color(0xFFE2E8F0) else Color(0xFF0F172A)
-
-      RecessedGlassPill(
-        isDarkMode = isDarkMode,
-        onClick = {
-          if (!isLoading) {
+      // 3. Clean Low-Glare Ghost Button for "Continue as Offline Scholar →"
+      val guestButtonShape = RoundedCornerShape(16.dp)
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(48.dp)
+          .clip(guestButtonShape)
+          .background(Color(0xFF0E1E2D).copy(alpha = 0.26f))
+          .border(
+            width = 1.dp,
+            color = Color.White.copy(alpha = 0.10f),
+            shape = guestButtonShape
+          )
+          .clickable(enabled = !isLoading) {
             loginErrorMessage = null
             loginSuccessMessage = null
             onContinueAsGuest()
           }
-        },
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 13.dp),
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(metrics.scaledDp(48))
-          .testTag("continue_as_guest_button")
+          .padding(horizontal = 20.dp)
+          .testTag("continue_as_guest_button"),
+        contentAlignment = Alignment.Center
       ) {
-        Box(
-          modifier = Modifier.fillMaxSize(),
-          contentAlignment = Alignment.Center
-        ) {
-          Text(
-            text = "Continue as Offline Scholar →",
-            style = MaterialTheme.typography.titleSmall.copy(
-              fontSize = 13.5.sp,
-              fontWeight = FontWeight.SemiBold
-            ),
-            color = guestPillTextColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-          )
-        }
+        Text(
+          text = "Continue as Offline Scholar →",
+          style = MaterialTheme.typography.titleSmall.copy(
+            fontFamily = AppleSansFamily,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium
+          ),
+          color = Color(0xFFCBD5E1),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
       }
     }
 
@@ -8133,6 +8106,137 @@ fun StartupLoginScreen(
         }
       )
     }
+  }
+}
+
+@Composable
+private fun AuthGlassInputField(
+  value: String,
+  onValueChange: (String) -> Unit,
+  label: String,
+  placeholder: String,
+  leadingIcon: ImageVector,
+  isFocused: Boolean,
+  onFocusChange: (Boolean) -> Unit,
+  metrics: ResponsiveMetrics,
+  modifier: Modifier = Modifier,
+  isPassword: Boolean = false,
+  isPasswordVisible: Boolean = false,
+  onTogglePasswordVisibility: (() -> Unit)? = null,
+  keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+  keyboardActions: KeyboardActions = KeyboardActions.Default
+) {
+  val inputShape = RoundedCornerShape(16.dp)
+  val borderColor by animateColorAsState(
+    targetValue = if (isFocused) {
+      Color(0xFF38BDF8).copy(alpha = 0.55f)
+    } else {
+      Color.White.copy(alpha = 0.08f)
+    },
+    animationSpec = tween(durationMillis = 200),
+    label = "authInputBorderColor"
+  )
+  val leadingIconColor by animateColorAsState(
+    targetValue = if (isFocused) {
+      Color(0xFF38BDF8)
+    } else {
+      Color(0xFF94A3B8).copy(alpha = 0.85f)
+    },
+    animationSpec = tween(durationMillis = 200),
+    label = "authInputLeadingIconColor"
+  )
+  val mutedLabelColor = Color(0xFF94A3B8)
+  val focusAccentColor = Color(0xFF38BDF8)
+
+  Box(
+    modifier = modifier
+      .clip(inputShape)
+      .background(Color(0xFF08131D).copy(alpha = 0.85f))
+      .border(
+        width = 1.dp,
+        color = borderColor,
+        shape = inputShape
+      )
+  ) {
+    OutlinedTextField(
+      value = value,
+      onValueChange = onValueChange,
+      label = {
+        Text(
+          text = label,
+          style = MaterialTheme.typography.bodySmall.copy(
+            fontWeight = FontWeight.Medium
+          ),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      },
+      placeholder = {
+        Text(
+          text = placeholder,
+          style = MaterialTheme.typography.bodyMedium,
+          color = Color(0xFF64748B),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      },
+      leadingIcon = {
+        Icon(
+          imageVector = leadingIcon,
+          contentDescription = null,
+          tint = leadingIconColor,
+          modifier = Modifier.size(20.dp)
+        )
+      },
+      trailingIcon = if (isPassword && onTogglePasswordVisibility != null) {
+        {
+          IconButton(
+            onClick = onTogglePasswordVisibility,
+            modifier = Modifier
+              .size(48.dp)
+              .minimumInteractiveComponentSize()
+              .testTag("toggle_password_visibility_button")
+          ) {
+            Icon(
+              imageVector = if (isPasswordVisible) {
+                Icons.Filled.VisibilityOff
+              } else {
+                Icons.Filled.Visibility
+              },
+              contentDescription = if (isPasswordVisible) "Hide password" else "Show password",
+              tint = if (isFocused) focusAccentColor else mutedLabelColor,
+              modifier = Modifier.size(20.dp)
+            )
+          }
+        }
+      } else null,
+      visualTransformation = if (isPassword && !isPasswordVisible) {
+        PasswordVisualTransformation()
+      } else {
+        VisualTransformation.None
+      },
+      textStyle = MaterialTheme.typography.bodyLarge.copy(
+        fontSize = metrics.scaledSp(15),
+        color = Color(0xFFF1F5F9),
+        fontWeight = FontWeight.Medium
+      ),
+      singleLine = true,
+      shape = inputShape,
+      colors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = Color.Transparent,
+        unfocusedBorderColor = Color.Transparent,
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
+        focusedLabelColor = focusAccentColor,
+        unfocusedLabelColor = mutedLabelColor,
+        cursorColor = focusAccentColor
+      ),
+      keyboardOptions = keyboardOptions,
+      keyboardActions = keyboardActions,
+      modifier = Modifier
+        .fillMaxWidth()
+        .onFocusChanged { onFocusChange(it.isFocused) }
+    )
   }
 }
 

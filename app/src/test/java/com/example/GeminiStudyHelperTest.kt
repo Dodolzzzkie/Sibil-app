@@ -19,10 +19,10 @@ class GeminiStudyHelperTest {
 
   @Test
   fun firebaseAiModelConfiguration_usesSupportedPrimaryAndFallbackModels() {
-    assertEquals("gemini-4-hydrogen", GeminiStudyClient.PRIMARY_MODEL_NAME)
+    assertEquals("gemini-3.8-flash", GeminiStudyClient.PRIMARY_MODEL_NAME)
     assertEquals("gemini-3.5-flash-lite", GeminiStudyClient.FALLBACK_MODEL_NAME)
     assertEquals(
-      listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite"),
+      listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"),
       GeminiStudyClient.MODEL_FALLBACK_ORDER
     )
     assertEquals(25_000L, GeminiStudyClient.PRIMARY_TIMEOUT_MS)
@@ -145,20 +145,23 @@ class GeminiStudyHelperTest {
     assertFalse(GeminiStudyClient.isTransientAiFailure(IllegalStateException("400 bad input")))
 
     val quotaMsg = GeminiStudyClient.formatSdkFailureMessage(
-      RuntimeException("Quota exceeded https://ai.google.dev/rate-limits")
+      RuntimeException("Quota exceeded for free tier https://ai.google.dev/rate-limits")
     )
     assertFalse(quotaMsg.contains("https://"))
-    assertTrue(quotaMsg.contains("temporarily busy", ignoreCase = true))
+    assertFalse(quotaMsg.contains("high demand", ignoreCase = true))
+    assertTrue(quotaMsg.contains("Quota exceeded for free tier", ignoreCase = true))
 
     val appCheckMsg = GeminiStudyClient.formatSdkFailureMessage(
       RuntimeException("403 App Check verification failed")
     )
     assertTrue(appCheckMsg.contains("App Check", ignoreCase = true))
+    assertTrue(appCheckMsg.contains("403 App Check verification failed", ignoreCase = true))
 
     val networkMsg = GeminiStudyClient.formatSdkFailureMessage(
       UnknownHostException("Unable to resolve host generativelanguage.googleapis.com")
     )
-    assertTrue(networkMsg.contains("internet connection", ignoreCase = true))
+    assertTrue(networkMsg.contains("network error", ignoreCase = true))
+    assertTrue(networkMsg.contains("Unable to resolve host", ignoreCase = true))
   }
 
   @Test

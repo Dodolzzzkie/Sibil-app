@@ -144,7 +144,6 @@ import com.google.firebase.ai.type.ResponseStoppedException
 import com.google.firebase.ai.type.SafetySetting
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -170,9 +169,9 @@ import org.json.JSONObject
 
 // ============================================================================
 // SIBIL AI • GLOBAL HOLOGRAPHIC GEMINI ASSISTANT (FIREBASE AI LOGIC)
-// - Official Firebase AI Logic SDK (`Firebase.ai` + App Check, zero bundled keys)
+// - Official Firebase AI Logic SDK (`Firebase.ai(backend = GenerativeBackend.googleAI())` + App Check, zero bundled keys)
 // - Multi-Chat Thread Persistence (`sibil_gemini_sessions`)
-// - Live Google Search Grounding (`Tool.googleSearch()`) + Clickable Sources & Search Entry Point
+// - Free-tier compatible model config (`gemini-3.8-flash` -> `gemini-3.5-flash-lite` failover)
 // - Open-Topic Freedom + Strict Explicit Content Censorship (`safetySettings`)
 // - Plus Jakarta Sans Geometric Typography + Marked.js & KaTeX Rich Rendering
 // ============================================================================
@@ -561,9 +560,9 @@ fun HolographicGeminiButton(
 
 /**
  * Official Firebase AI Logic (`Firebase.ai`) & Multi-Chat Session Engine (`GeminiStudyClient`):
- * - Uses `GenerativeBackend.googleAI()` with App Check attestation (zero bundled API keys).
- * - Uses `gemini-4-hydrogen` (`ThinkingLevel.LOW`) with automatic failover to `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`).
- * - Enables live Google Search grounding (`Tool.googleSearch()`) and parses clickable citations + Search Entry Point.
+ * - Explicitly uses `GenerativeBackend.googleAI()` (free Gemini Developer API backend) with App Check attestation.
+ * - Uses `gemini-3.8-flash` (`ThinkingLevel.LOW`) with automatic failover to `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`).
+ * - Omits unsupported/billed parameters (`candidateCount`, `presencePenalty`, `frequencyPenalty`, default `Tool.googleSearch()`) for Spark-plan compatibility.
  * - Persists multiple `GeminiChatThread` conversations in `SharedPreferences("sibil_gemini_sessions")`.
  * - Enforces strict Gemini `safetySettings` + pre-flight explicit-content filter.
  */
@@ -575,7 +574,7 @@ object GeminiStudyClient {
   private const val MAX_PERSISTED_THREADS = 40
   private const val MAX_INLINE_IMAGE_BYTES = 19 * 1024 * 1024
 
-  const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+  const val PRIMARY_MODEL_NAME = "gemini-3.8-flash"
   const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
   internal const val PRIMARY_TIMEOUT_MS = 25_000L
   internal const val FALLBACK_TIMEOUT_MS = 35_000L
@@ -589,7 +588,7 @@ object GeminiStudyClient {
     "This topic is restricted by Sibil AI's explicit content safety policy."
 
   const val GENERAL_SYSTEM_INSTRUCTION =
-    "You are Sibil AI, an intelligent, helpful assistant built into Sibil CE. Give users full freedom to ask about any topic—including Civil Engineering (MSTE, PSAD, HPGE, NSCP 2015, Surveying, Max Fajardo Estimating, Casio fx-570ES PLUS shortcuts), programming, science, history, writing, or general everyday questions. Use Google Search grounding for current or factual queries. However, you must strictly refuse and censor any sexually explicit, NSFW, pornographic, erotic, violent, self-harm, or hate-speech content. Formatting rules: Format responses cleanly with Markdown (### headings, **bold**, - bullet lists, tables, and --- horizontal rules). Always write mathematical notation using standard LaTeX delimiters: $ ... $ for inline symbols and units (e.g., $\\sigma$, $\\tau$, $\\text{MPa}$) and $$ ... $$ for standalone display equations (e.g., $$\\sigma = \\frac{P}{A}$$). Never replace $ with ¥."
+    "You are Sibil AI, an intelligent, helpful assistant built into Sibil CE. Give users full freedom to ask about any topic—including Civil Engineering (MSTE, PSAD, HPGE, NSCP 2015, Surveying, Max Fajardo Estimating, Casio fx-570ES PLUS shortcuts), programming, science, history, writing, or general everyday questions. However, you must strictly refuse and censor any sexually explicit, NSFW, pornographic, erotic, violent, self-harm, or hate-speech content. Formatting rules: Format responses cleanly with Markdown (### headings, **bold**, - bullet lists, tables, and --- horizontal rules). Always write mathematical notation using standard LaTeX delimiters: $ ... $ for inline symbols and units (e.g., $\\sigma$, $\\tau$, $\\text{MPa}$) and $$ ... $$ for standalone display equations (e.g., $$\\sigma = \\frac{P}{A}$$). Never replace $ with ¥."
 
   private val EXPLICIT_CONTENT_PATTERNS = listOf(
     Regex("""\b(porn|pornography|pornographic|hentai|nsfw|xxx|nudes?|nudity|onlyfans)\b""", RegexOption.IGNORE_CASE),
@@ -598,18 +597,20 @@ object GeminiStudyClient {
     Regex("""\b(how\s+to\s+(commit\s+suicide|kill\s+myself|self[\s-]harm|make\s+a\s+bomb))\b""", RegexOption.IGNORE_CASE)
   )
 
-  private val TRANSIENT_HTTP_STATUS_REGEX = Regex("""\b(?:429|503|504)\b""")
+  private val TRANSIENT_HTTP_STATUS_REGEX = Regex("""\b(?:429|500|502|503|504)\b""")
   private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("""\b(?:400|401|403)\b""")
   private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
+    "capacity",
     "high demand",
     "resource exhausted",
     "resource_exhausted",
     "quota",
     "rate limit",
     "too many requests",
-    "deadline exceeded"
+    "deadline exceeded",
+    "try again"
   )
 
   private val sharedSafetySettings: List<SafetySetting> by lazy {
@@ -628,7 +629,6 @@ object GeminiStudyClient {
     val ai = Firebase.ai(backend = GenerativeBackend.googleAI())
     return ai.generativeModel(
       modelName = modelName,
-      tools = listOf(Tool.googleSearch()),
       safetySettings = sharedSafetySettings,
       generationConfig = generationConfig {
         thinkingConfig = thinkingConfig {
@@ -844,33 +844,28 @@ object GeminiStudyClient {
     if (e is RequestTimeoutException || e is QuotaExceededException) {
       return true
     }
-    if (e is ServerException) {
-      return classifyTransientServerMessage(e.message.orEmpty())
-    }
-    return false
+    return classifyTransientServerMessage(e.message.orEmpty())
   }
 
   internal fun formatSdkFailureMessage(error: Throwable): String {
-    if (error is TimeoutCancellationException || error is RequestTimeoutException) {
-      return "Sibil AI took too long to respond. Please check your connection and try again."
-    }
-    if (error is QuotaExceededException) {
-      return "Sibil AI is experiencing high demand right now. Please try again in a few moments."
-    }
-    val raw = error.localizedMessage.orEmpty()
+    val raw = (error.localizedMessage ?: error.message).orEmpty()
     val lower = raw.lowercase(Locale.US)
     val sanitizedDetail = raw.replace(Regex("""https?://\S+"""), "").trim()
+    val detailText = sanitizedDetail.ifBlank { error::class.simpleName ?: "Network or quota error" }
+
+    if (error is TimeoutCancellationException || error is RequestTimeoutException) {
+      return "Sibil AI request timed out: $detailText"
+    }
+    if (error is QuotaExceededException) {
+      return "Sibil AI could not complete the request (quota/rate limit): $detailText"
+    }
     return when {
       "app check" in lower || "403" in lower ->
-        "Firebase App Check verification failed for Sibil AI. Please restart the app or verify your connection and try again."
-      "quota" in lower || "resource_exhausted" in lower || "429" in lower || "too many requests" in lower ->
-        "Sibil AI is temporarily busy due to high traffic. Please try again in a few seconds."
+        "Firebase App Check verification failed for Sibil AI: $detailText"
       "network" in lower || "unable to resolve host" in lower || "timeout" in lower || "connect" in lower ->
-        "Unable to reach Sibil AI right now. Please check your internet connection and try again."
-      sanitizedDetail.isNotBlank() ->
-        "Sibil AI could not complete your request: $sanitizedDetail"
+        "Unable to reach Sibil AI (network error): $detailText"
       else ->
-        "Unable to reach Sibil AI right now. Please try again in a moment."
+        "Sibil AI could not complete the request: $detailText"
     }
   }
 
@@ -881,14 +876,14 @@ object GeminiStudyClient {
       return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
     } catch (e: TimeoutCancellationException) {
       currentCoroutineContext().ensureActive()
-      Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back to $FALLBACK_MODEL_NAME", e)
+      Log.w(TAG, "Primary model ($PRIMARY_MODEL_NAME) timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back to $FALLBACK_MODEL_NAME", e)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       if (!isTransientAiFailure(e)) {
         throw e
       }
-      Log.w(TAG, "Primary model hit transient error; falling back to $FALLBACK_MODEL_NAME", e)
+      Log.w(TAG, "Primary model ($PRIMARY_MODEL_NAME) hit transient error (${e.message}); falling back to $FALLBACK_MODEL_NAME", e)
     }
     return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
   }
