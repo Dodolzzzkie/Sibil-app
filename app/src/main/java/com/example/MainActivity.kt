@@ -468,6 +468,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -475,6 +476,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -3744,9 +3746,9 @@ fun getFirebaseAuthOrNull(context: Context? = null): FirebaseAuth? {
 fun mapFirebaseAuthExceptionToMessage(exception: Throwable?, isSignUp: Boolean): String {
   if (exception is TimeoutCancellationException) {
     return if (isSignUp) {
-      "Account creation timed out after 12 seconds. Please check your internet connection and try again."
+      "Account creation timed out after 30 seconds. Please check your internet connection and try again."
     } else {
-      "Sign in timed out after 12 seconds. Please check your internet connection and try again."
+      "Sign in timed out after 30 seconds. Please check your internet connection and try again."
     }
   }
   val errorCode = (exception as? FirebaseAuthException)?.errorCode.orEmpty()
@@ -3756,10 +3758,12 @@ fun mapFirebaseAuthExceptionToMessage(exception: Throwable?, isSignUp: Boolean):
     exception is java.net.UnknownHostException ||
     exception is java.io.IOException ||
     errorCode == "ERROR_NETWORK_REQUEST_FAILED" ||
-    rawMessage.contains("network", ignoreCase = true) ||
-    rawMessage.contains("timeout", ignoreCase = true) ||
-    rawMessage.contains("timed out", ignoreCase = true) ||
-    rawMessage.contains("unreachable", ignoreCase = true)
+    (exception !is FirebaseAuthException && (
+      rawMessage.contains("network", ignoreCase = true) ||
+        rawMessage.contains("timeout", ignoreCase = true) ||
+        rawMessage.contains("timed out", ignoreCase = true) ||
+        rawMessage.contains("unreachable", ignoreCase = true)
+      ))
 
   if (isNetworkFailure) {
     return "Network error. Please check your internet connection and try again."
@@ -7414,13 +7418,8 @@ fun StartupLoginScreen(
       loginSuccessMessage = null
 
       authCoroutineScope.launch {
-        var authenticatedUser: FirebaseUser? = null
-        var resolvedEmail = trimmedEmail
-        var resolvedDisplayName = fullName.trim()
-          .ifBlank { trimmedEmail.substringBefore("@").ifBlank { trimmedEmail } }
-
         try {
-          withTimeout(12_000L) {
+          val firebaseUser = withTimeout(30_000L) {
             if (FirebaseApp.getApps(context).isEmpty()) {
               FirebaseApp.initializeApp(context)
             }
@@ -7433,81 +7432,45 @@ fun StartupLoginScreen(
             val authResult = auth
               .signInWithEmailAndPassword(trimmedEmail, password)
               .awaitFirebaseTask()
-            val firebaseUser = authResult.user ?: auth.currentUser
+            authResult.user ?: auth.currentUser
               ?: throw IllegalStateException("Authentication succeeded, but no user session was returned.")
-
-            authenticatedUser = firebaseUser
-            resolvedEmail = firebaseUser.email?.trim().orEmpty().ifBlank { trimmedEmail }
-            resolvedDisplayName = firebaseUser.displayName?.trim().orEmpty()
-              .ifBlank { fullName.trim() }
-              .ifBlank { resolvedEmail.substringBefore("@").ifBlank { resolvedEmail } }
-
-            // Best-effort /users/{uid} Realtime Database profile & tier fetch inside the 12s window.
-            // Any failure or timeout here falls back to cached/default user data without blocking Dashboard login.
-            try {
-              val idToken = SibilRealtimeDbRest.fetchIdToken(firebaseUser, forceRefresh = false)
-              if (!idToken.isNullOrBlank()) {
-                val remotePayload = FirebaseRealtimeSyncGateway.pullSyncData(firebaseUser.uid, idToken)
-                val remoteProfileName = remotePayload?.settings?.profileName?.trim().orEmpty()
-                if (remoteProfileName.isNotBlank()) {
-                  resolvedDisplayName = remoteProfileName
-                }
-              }
-              SibilEntitlementManager.syncTierFromCloud(context)
-            } catch (profileErr: CancellationException) {
-              throw profileErr
-            } catch (profileErr: Throwable) {
-              Log.w("SibilAuth", "Post-login /users/${firebaseUser.uid} fetch failed; using cached/default data: ${profileErr.message}")
-            }
           }
 
+          val resolvedEmail = firebaseUser.email?.trim().orEmpty().ifBlank { trimmedEmail }
+          val resolvedDisplayName = firebaseUser.displayName?.trim().orEmpty()
+            .ifBlank { fullName.trim() }
+            .ifBlank { resolvedEmail.substringBefore("@").ifBlank { resolvedEmail } }
+
+          // Navigate immediately once FirebaseAuth succeeds without blocking on Realtime Database
           loginErrorMessage = null
           loginSuccessMessage = null
           onFirebaseLoginSuccess(resolvedEmail, resolvedDisplayName, password)
+
+          // Run user profile/tier sync in Firebase Realtime Database asynchronously with 4s cap
+          val appContext = context.applicationContext
+          CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            withTimeoutOrNull(4_000L) {
+              try {
+                val idToken = SibilRealtimeDbRest.fetchIdToken(firebaseUser, forceRefresh = false)
+                if (!idToken.isNullOrBlank()) {
+                  FirebaseRealtimeSyncGateway.pullSyncData(firebaseUser.uid, idToken)
+                }
+                SibilEntitlementManager.syncTierFromCloud(appContext)
+              } catch (profileErr: CancellationException) {
+                throw profileErr
+              } catch (profileErr: Throwable) {
+                Log.w("SibilAuth", "Background /users/${firebaseUser.uid} fetch failed; using cached/default data: ${profileErr.message}")
+              }
+            }
+          }
+        } catch (e: FirebaseAuthException) {
+          loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
         } catch (e: TimeoutCancellationException) {
-          val currentUser = authenticatedUser ?: runCatching {
-            FirebaseAuth.getInstance().currentUser?.takeIf { !it.isAnonymous }
-          }.getOrNull()
-          if (currentUser != null) {
-            val fallbackEmail = currentUser.email?.trim().orEmpty().ifBlank { resolvedEmail }
-            val fallbackDisplayName = currentUser.displayName?.trim().orEmpty()
-              .ifBlank { resolvedDisplayName }
-              .ifBlank { fallbackEmail.substringBefore("@").ifBlank { fallbackEmail } }
-            loginErrorMessage = null
-            loginSuccessMessage = null
-            onFirebaseLoginSuccess(fallbackEmail, fallbackDisplayName, password)
-          } else {
-            loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
-          }
+          loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
         } catch (e: CancellationException) {
-          if (!isActive) throw e
-          val currentUser = authenticatedUser ?: runCatching {
-            FirebaseAuth.getInstance().currentUser?.takeIf { !it.isAnonymous }
-          }.getOrNull()
-          if (currentUser != null) {
-            val fallbackEmail = currentUser.email?.trim().orEmpty().ifBlank { resolvedEmail }
-            val fallbackDisplayName = currentUser.displayName?.trim().orEmpty()
-              .ifBlank { resolvedDisplayName }
-              .ifBlank { fallbackEmail.substringBefore("@").ifBlank { fallbackEmail } }
-            loginErrorMessage = null
-            loginSuccessMessage = null
-            onFirebaseLoginSuccess(fallbackEmail, fallbackDisplayName, password)
-          } else {
-            loginErrorMessage = "Sign in was canceled. Please try again."
-          }
+          throw e
         } catch (e: Throwable) {
-          val currentUser = authenticatedUser
-          if (currentUser != null) {
-            val fallbackEmail = currentUser.email?.trim().orEmpty().ifBlank { resolvedEmail }
-            val fallbackDisplayName = currentUser.displayName?.trim().orEmpty()
-              .ifBlank { resolvedDisplayName }
-              .ifBlank { fallbackEmail.substringBefore("@").ifBlank { fallbackEmail } }
-            loginErrorMessage = null
-            loginSuccessMessage = null
-            onFirebaseLoginSuccess(fallbackEmail, fallbackDisplayName, password)
-          } else {
-            loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
-          }
+          loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = false)
         } finally {
           isLoading = false
           onAuthFlowInProgressChange(false)
@@ -7538,7 +7501,7 @@ fun StartupLoginScreen(
 
       authCoroutineScope.launch {
         try {
-          val resolvedEmail = withTimeout(12_000L) {
+          val createdUser = withTimeout(30_000L) {
             if (FirebaseApp.getApps(context).isEmpty()) {
               FirebaseApp.initializeApp(context)
             }
@@ -7547,23 +7510,47 @@ fun StartupLoginScreen(
             val authResult = auth
               .createUserWithEmailAndPassword(trimmedEmail, password)
               .awaitFirebaseTask()
-            val profileUpdate = UserProfileChangeRequest.Builder()
-              .setDisplayName(trimmedFullName)
-              .build()
-            runCatching { authResult.user?.updateProfile(profileUpdate) }
-            authResult.user?.email?.trim().orEmpty().ifBlank { trimmedEmail }
+            authResult.user ?: auth.currentUser
+              ?: throw IllegalStateException("Account creation succeeded, but no user session was returned.")
           }
+
+          val resolvedEmail = createdUser.email?.trim().orEmpty().ifBlank { trimmedEmail }
+          val profileUpdate = UserProfileChangeRequest.Builder()
+            .setDisplayName(trimmedFullName)
+            .build()
+          runCatching { createdUser.updateProfile(profileUpdate) }
+
+          // Navigate immediately once FirebaseAuth succeeds without blocking on Realtime Database
           loginErrorMessage = null
           loginSuccessMessage = null
           Toast.makeText(context, "Account created successfully!", Toast.LENGTH_SHORT).show()
           onCompleteSignUp(resolvedEmail, password, trimmedFullName, "")
+
+          // Run user profile initialization/sync in Firebase Realtime Database asynchronously with 4s cap
+          val appContext = context.applicationContext
+          CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            withTimeoutOrNull(4_000L) {
+              try {
+                val idToken = SibilRealtimeDbRest.fetchIdToken(createdUser, forceRefresh = false)
+                if (!idToken.isNullOrBlank()) {
+                  FirebaseRealtimeSyncGateway.pullSyncData(createdUser.uid, idToken)
+                }
+                SibilEntitlementManager.syncTierFromCloud(appContext)
+              } catch (profileErr: CancellationException) {
+                throw profileErr
+              } catch (profileErr: Throwable) {
+                Log.w("SibilAuth", "Background /users/${createdUser.uid} init failed: ${profileErr.message}")
+              }
+            }
+          }
+        } catch (e: FirebaseAuthException) {
+          loginSuccessMessage = null
+          loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = true)
         } catch (e: TimeoutCancellationException) {
           loginSuccessMessage = null
           loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = true)
         } catch (e: CancellationException) {
-          if (!isActive) throw e
-          loginSuccessMessage = null
-          loginErrorMessage = "Registration was canceled. Please try again."
+          throw e
         } catch (e: Throwable) {
           loginSuccessMessage = null
           loginErrorMessage = mapFirebaseAuthExceptionToMessage(e, isSignUp = true)
@@ -8080,7 +8067,7 @@ fun StartupLoginScreen(
         contentAlignment = Alignment.Center
       ) {
         Text(
-          text = "Continue as Offline Scholar →",
+          text = "Continue as Offline Scholar \u2192",
           style = MaterialTheme.typography.titleSmall.copy(
             fontFamily = AppleSansFamily,
             fontSize = 13.5.sp,
